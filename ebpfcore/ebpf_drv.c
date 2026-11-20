@@ -55,8 +55,6 @@ PSECURITY_DESCRIPTOR ebpf_execution_context_privileged_security_descriptor = NUL
 //
 static EVT_WDF_FILE_CLOSE _ebpf_driver_file_close;
 static EVT_WDF_DEVICE_FILE_CREATE _ebpf_driver_file_create;
-static EVT_WDF_FILE_CLEANUP _ebpf_driver_file_cleanup;
-static EVT_WDF_IO_IN_CALLER_CONTEXT _ebpf_driver_io_in_caller_context;
 static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL _ebpf_driver_io_device_control;
 static EVT_WDFDEVICE_WDM_IRP_PREPROCESS _ebpf_driver_query_volume_information;
 static EVT_WDF_REQUEST_CANCEL _ebpf_driver_io_device_control_cancel;
@@ -65,61 +63,10 @@ DRIVER_INITIALIZE DriverEntry;
 typedef struct _ebpf_file_context
 {
     ebpf_namespace_state_t namespace_state;
-    ebpf_lock_t request_lock;
-    ebpf_list_entry_t pending_requests;
-    bool closing;
     bool initialized;
 } ebpf_file_context_t;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(ebpf_file_context_t, _ebpf_driver_get_file_context)
-
-typedef struct _ebpf_driver_request_context
-{
-    ebpf_request_context_t scope;
-    ebpf_lock_t lock;
-    ebpf_list_entry_t entry;
-    WDFREQUEST request;
-    WDFFILEOBJECT file;
-    void* input;
-    void* output;
-    uint16_t input_length;
-    uint16_t output_length;
-    ebpf_operation_id_t operation;
-    ebpf_result_t result;
-    size_t completed_length;
-    bool initialized;
-    bool enrolled;
-    bool starting;
-    bool arming;
-    bool registered;
-    bool cancel_active;
-    bool cancel_requested;
-    bool cleanup_visited;
-    bool completed;
-    bool completing;
-    bool terminal;
-} ebpf_driver_request_context_t;
-
-WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(ebpf_driver_request_context_t, _ebpf_driver_get_request_context)
-
-static void
-_ebpf_driver_dispatch_request(
-    _In_ WDFDEVICE device,
-    _In_ WDFREQUEST request,
-    size_t output_buffer_length,
-    size_t input_buffer_length,
-    unsigned long io_control_code);
-
-static void
-_ebpf_driver_cancel_request(_In_ WDFREQUEST request, bool from_framework);
-
-static VOID
-_ebpf_driver_io_device_control(
-    _In_ WDFQUEUE queue,
-    _In_ WDFREQUEST request,
-    size_t output_buffer_length,
-    size_t input_buffer_length,
-    unsigned long io_control_code);
 
 static _Must_inspect_result_ NTSTATUS
 _ebpf_driver_initialize_local_service_sid(_Out_ PSID sid)
@@ -750,12 +697,9 @@ _ebpf_driver_initialize_device(WDFDRIVER driver_handle, _Out_ WDFDEVICE* device)
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, ebpf_file_context_t);
     attributes.SynchronizationScope = WdfSynchronizationScopeNone;
     WDF_FILEOBJECT_CONFIG_INIT(
-        &file_object_config, _ebpf_driver_file_create, _ebpf_driver_file_close, _ebpf_driver_file_cleanup);
+        &file_object_config, _ebpf_driver_file_create, _ebpf_driver_file_close, WDF_NO_EVENT_CALLBACK);
     file_object_config.FileObjectClass = WdfFileObjectWdfCannotUseFsContexts;
     WdfDeviceInitSetFileObjectConfig(device_initialize, &file_object_config, &attributes);
-#if !defined(USERSIM_DLLMAIN)
-    WdfDeviceInitSetIoInCallerContextCallback(device_initialize, _ebpf_driver_io_in_caller_context);
-#endif
 
     // WDF framework doesn't handle IRP_MJ_QUERY_VOLUME_INFORMATION so register a handler for this IRP.
     status = WdfDeviceInitAssignWdmIrpPreprocessCallback(
@@ -880,43 +824,8 @@ _ebpf_driver_file_create(WDFDEVICE device, WDFREQUEST request, WDFFILEOBJECT fil
     UNREFERENCED_PARAMETER(device);
     ebpf_file_context_t* context = _ebpf_driver_get_file_context(file);
     ebpf_namespace_state_initialize(&context->namespace_state);
-    ebpf_lock_create(&context->request_lock);
-    ebpf_list_initialize(&context->pending_requests);
     context->initialized = true;
     WdfRequestComplete(request, STATUS_SUCCESS);
-}
-
-static void
-_ebpf_driver_file_cleanup(WDFFILEOBJECT file)
-{
-    ebpf_file_context_t* context = _ebpf_driver_get_file_context(file);
-    if (!context->initialized) {
-        return;
-    }
-    ebpf_lock_state_t state = ebpf_lock_lock(&context->request_lock);
-    context->closing = true;
-    ebpf_lock_unlock(&context->request_lock, state);
-    for (;;) {
-        WDFREQUEST pending = NULL;
-        state = ebpf_lock_lock(&context->request_lock);
-        for (ebpf_list_entry_t* entry = context->pending_requests.Flink; entry != &context->pending_requests;
-             entry = entry->Flink) {
-            ebpf_driver_request_context_t* request_context =
-                EBPF_FROM_FIELD(ebpf_driver_request_context_t, entry, entry);
-            if (!request_context->cleanup_visited) {
-                request_context->cleanup_visited = true;
-                pending = request_context->request;
-                WdfObjectReference(pending);
-                break;
-            }
-        }
-        ebpf_lock_unlock(&context->request_lock, state);
-        if (pending == NULL) {
-            break;
-        }
-        _ebpf_driver_cancel_request(pending, false);
-        WdfObjectDereference(pending);
-    }
 }
 
 static void
@@ -926,119 +835,27 @@ _ebpf_driver_file_close(WDFFILEOBJECT wdf_file_object)
     ebpf_core_close_context(file_object->FsContext2);
     ebpf_file_context_t* context = _ebpf_driver_get_file_context(wdf_file_object);
     if (context->initialized) {
-        ebpf_lock_destroy(&context->request_lock);
         ebpf_namespace_state_destroy(&context->namespace_state);
         context->initialized = false;
     }
 }
 
 static void
-_ebpf_driver_request_cleanup(WDFOBJECT object)
+_ebpf_driver_io_device_control_complete(_Inout_ void* context, size_t output_buffer_length, ebpf_result_t result)
 {
-    ebpf_driver_request_context_t* context = _ebpf_driver_get_request_context(object);
-    if (context->initialized) {
-        EBPF_OBJECT_RELEASE_REFERENCE(context->scope.referenced_object);
-        ebpf_lock_destroy(&context->lock);
-        context->initialized = false;
-    }
-}
-
-static void
-_ebpf_driver_try_complete(WDFREQUEST request)
-{
-    WdfObjectReference(request);
-    ebpf_driver_request_context_t* context = _ebpf_driver_get_request_context(request);
-    ebpf_lock_state_t state = ebpf_lock_lock(&context->lock);
-    if (!context->completed || context->starting || context->arming || context->cancel_active || context->completing ||
-        context->terminal) {
-        ebpf_lock_unlock(&context->lock, state);
-        WdfObjectDereference(request);
-        return;
-    }
-    context->completing = true;
-    bool registered = context->registered;
-    ebpf_lock_unlock(&context->lock, state);
-
-    NTSTATUS status = registered ? WdfRequestUnmarkCancelable(request) : STATUS_SUCCESS;
-    state = ebpf_lock_lock(&context->lock);
-    context->completing = false;
-    if (status == STATUS_CANCELLED || context->cancel_active) {
-        // The cancellation callback may have finished while UnmarkCancelable returned.
-        bool retry = !context->registered && !context->cancel_active;
-        ebpf_lock_unlock(&context->lock, state);
-        if (retry) {
-            _ebpf_driver_try_complete(request);
-        }
-        WdfObjectDereference(request);
-        return;
-    }
-    context->registered = false;
-    context->terminal = true;
-    ebpf_lock_unlock(&context->lock, state);
-
-    ebpf_file_context_t* file_context = _ebpf_driver_get_file_context(context->file);
-    state = ebpf_lock_lock(&file_context->request_lock);
-    if (context->enrolled) {
-        ebpf_list_remove_entry(&context->entry);
-        context->enrolled = false;
-    }
-    ebpf_lock_unlock(&file_context->request_lock, state);
-    WdfRequestCompleteWithInformation(request, ebpf_result_to_ntstatus(context->result), context->completed_length);
-    WdfObjectDereference(request);
-    WdfObjectDereference(request);
-}
-
-static void
-_ebpf_driver_io_device_control_complete(_Inout_ void* request_pointer, size_t length, ebpf_result_t result)
-{
-    WDFREQUEST request = (WDFREQUEST)request_pointer;
-    ebpf_driver_request_context_t* context = _ebpf_driver_get_request_context(request);
-    ebpf_lock_state_t state = ebpf_lock_lock(&context->lock);
-    context->completed = true;
-    context->result = result;
-    if (result == EBPF_SUCCESS && length <= context->output_length) {
-        context->completed_length = length;
-    } else if (result == EBPF_INSUFFICIENT_BUFFER) {
-        context->completed_length = context->output_length;
-    } else {
-        context->completed_length = 0;
-        if (result == EBPF_SUCCESS) {
-            context->result = EBPF_INVALID_ARGUMENT;
-        }
-    }
-    ebpf_lock_unlock(&context->lock, state);
-    _ebpf_driver_try_complete(request);
-}
-
-static void
-_ebpf_driver_cancel_request(_In_ WDFREQUEST request, bool from_framework)
-{
-    WdfObjectReference(request);
-    ebpf_driver_request_context_t* context = _ebpf_driver_get_request_context(request);
-    ebpf_lock_state_t state = ebpf_lock_lock(&context->lock);
-    context->cancel_requested = true;
-    if (from_framework) {
-        context->registered = false;
-    }
-    bool cancel = !context->starting && !context->arming && !context->completed && !context->cancel_active;
-    if (cancel) {
-        context->cancel_active = true;
-    }
-    ebpf_lock_unlock(&context->lock, state);
-    if (cancel) {
-        (void)ebpf_core_cancel_protocol_handler(request);
-        state = ebpf_lock_lock(&context->lock);
-        context->cancel_active = false;
-        ebpf_lock_unlock(&context->lock, state);
-    }
-    _ebpf_driver_try_complete(request);
+    NTSTATUS status;
+    WDFREQUEST request = (WDFREQUEST)context;
+    status = WdfRequestUnmarkCancelable(request);
+    UNREFERENCED_PARAMETER(status);
+    WdfRequestCompleteWithInformation(request, ebpf_result_to_ntstatus(result), output_buffer_length);
     WdfObjectDereference(request);
 }
 
 static void
 _ebpf_driver_io_device_control_cancel(WDFREQUEST request)
 {
-    _ebpf_driver_cancel_request(request, true);
+    // https://docs.microsoft.com/en-us/windows-hardware/drivers/ddi/wdfrequest/nc-wdfrequest-evt_wdf_request_cancel
+    ebpf_core_cancel_protocol_handler(request);
 }
 
 static bool
@@ -1076,108 +893,9 @@ _ebpf_driver_io_device_control(
     size_t input_buffer_length,
     unsigned long io_control_code)
 {
-#if defined(USERSIM_DLLMAIN)
-    _ebpf_driver_dispatch_request(
-        WdfIoQueueGetDevice(queue), request, output_buffer_length, input_buffer_length, io_control_code);
-#else
     UNREFERENCED_PARAMETER(queue);
-    UNREFERENCED_PARAMETER(output_buffer_length);
-    UNREFERENCED_PARAMETER(input_buffer_length);
-    UNREFERENCED_PARAMETER(io_control_code);
-    ebpf_driver_request_context_t* context = _ebpf_driver_get_request_context(request);
-    ebpf_file_context_t* file_context = _ebpf_driver_get_file_context(context->file);
-    // Keep distinct references for the dispatch stack and eventual terminal completion.
-    WdfObjectReference(request);
-    WdfObjectReference(request);
-    ebpf_lock_state_t state = ebpf_lock_lock(&file_context->request_lock);
-    bool closing = file_context->closing;
-    if (!closing) {
-        ebpf_list_insert_tail(&file_context->pending_requests, &context->entry);
-        context->enrolled = true;
-    }
-    ebpf_lock_unlock(&file_context->request_lock, state);
-    if (closing) {
-        context->starting = false;
-        _ebpf_driver_io_device_control_complete(request, 0, EBPF_CANCELED);
-        WdfObjectDereference(request);
-        return;
-    }
-    ebpf_result_t result = ebpf_core_invoke_protocol_handler(
-        &context->scope,
-        context->operation,
-        context->input,
-        context->input_length,
-        context->output,
-        context->output_length,
-        request,
-        _ebpf_driver_io_device_control_complete);
-    state = ebpf_lock_lock(&context->lock);
-    context->starting = false;
-    if (!context->completed && result != EBPF_PENDING) {
-        context->completed = true;
-        context->result = result;
-        context->completed_length = 0;
-    }
-    bool completed = context->completed;
-    if (!completed) {
-        // Core cancellation state now exists; inline completion was deferred during start.
-        context->arming = true;
-        context->registered = true;
-    }
-    ebpf_lock_unlock(&context->lock, state);
-    if (completed) {
-        _ebpf_driver_try_complete(request);
-        WdfObjectDereference(request);
-        return;
-    }
-    NTSTATUS status = WdfRequestMarkCancelableEx(request, _ebpf_driver_io_device_control_cancel);
-    state = ebpf_lock_lock(&context->lock);
-    context->arming = false;
-    if (!NT_SUCCESS(status)) {
-        context->registered = false;
-        context->cancel_requested = true;
-    }
-    bool cancel = context->cancel_requested;
-    ebpf_lock_unlock(&context->lock, state);
-    if (!NT_SUCCESS(status) && status != STATUS_CANCELLED) {
-        EBPF_LOG_NTSTATUS_API_FAILURE(EBPF_TRACELOG_KEYWORD_ERROR, WdfRequestMarkCancelableEx, status);
-    }
-    if (cancel) {
-        _ebpf_driver_cancel_request(request, false);
-    } else {
-        _ebpf_driver_try_complete(request);
-    }
-    WdfObjectDereference(request);
-#endif
-}
-
-static void
-_ebpf_driver_io_in_caller_context(WDFDEVICE device, WDFREQUEST request)
-{
-    WDF_REQUEST_PARAMETERS parameters;
-    WDF_REQUEST_PARAMETERS_INIT(&parameters);
-    WdfRequestGetParameters(request, &parameters);
-    if (parameters.Type != WdfRequestTypeDeviceControl) {
-        WdfRequestComplete(request, STATUS_INVALID_DEVICE_REQUEST);
-        return;
-    }
-    _ebpf_driver_dispatch_request(
-        device,
-        request,
-        parameters.Parameters.DeviceIoControl.OutputBufferLength,
-        parameters.Parameters.DeviceIoControl.InputBufferLength,
-        parameters.Parameters.DeviceIoControl.IoControlCode);
-}
-
-static void
-_ebpf_driver_dispatch_request(
-    _In_ WDFDEVICE device,
-    _In_ WDFREQUEST request,
-    size_t output_buffer_length,
-    size_t input_buffer_length,
-    unsigned long io_control_code)
-{
     NTSTATUS status = STATUS_SUCCESS;
+    WDFDEVICE device = WdfIoQueueGetDevice(queue);
     void* input_buffer = NULL;
     void* output_buffer = NULL;
     size_t actual_input_length = 0;
@@ -1186,25 +904,20 @@ _ebpf_driver_dispatch_request(
     struct _ebpf_operation_header* user_reply = NULL;
     bool async = false;
     bool privileged = false;
+    bool wdf_request_ref_acquired = false;
+    void* async_context = NULL;
     ebpf_request_context_t scope = {0};
     WDFFILEOBJECT file = NULL;
 #if !defined(USERSIM_DLLMAIN)
     file = WdfRequestGetFileObject(request);
 #endif
 
+    UNREFERENCED_PARAMETER(device);
+
     switch (io_control_code) {
     case IOCTL_EBPF_CTL_METHOD_BUFFERED:
-        // Verify that length of the input buffer supplied to the request object
-        // is not zero
         if (input_buffer_length != 0) {
-            // Retrieve the input buffer associated with the request object
-            status = WdfRequestRetrieveInputBuffer(
-                request,             // Request object
-                input_buffer_length, // Length of input buffer
-                &input_buffer,       // Pointer to buffer
-                &actual_input_length // Length of buffer
-            );
-
+            status = WdfRequestRetrieveInputBuffer(request, input_buffer_length, &input_buffer, &actual_input_length);
             if (!NT_SUCCESS(status)) {
                 EBPF_LOG_NTSTATUS_API_FAILURE(EBPF_TRACELOG_KEYWORD_ERROR, WdfRequestRetrieveInputBuffer, status);
                 goto Done;
@@ -1244,19 +957,13 @@ _ebpf_driver_dispatch_request(
                     goto Done;
                 }
 
-                if (file == NULL) {
-                    // Usersim does not model control FILE_OBJECTs. Never substitute a successful null scope.
-                    status = STATUS_INVALID_DEVICE_STATE;
-                    goto Done;
+                if (file != NULL) {
+                    ebpf_file_context_t* file_context = _ebpf_driver_get_file_context(file);
+                    if (file_context->initialized && WdfFileObjectWdmGetFileObject(file)->FsContext2 == NULL) {
+                        ebpf_namespace_state_capture(&file_context->namespace_state, &scope);
+                    }
                 }
-                ebpf_file_context_t* file_context = _ebpf_driver_get_file_context(file);
-                if (!file_context->initialized || WdfFileObjectWdmGetFileObject(file)->FsContext2 != NULL) {
-                    status = STATUS_INVALID_DEVICE_STATE;
-                    goto Done;
-                }
-                if (!async) {
-                    ebpf_namespace_state_capture(&file_context->namespace_state, &scope);
-                }
+
                 if (actual_input_length < minimum_request_size || user_request->length > actual_input_length ||
                     user_request->length < minimum_request_size) {
                     status = STATUS_INVALID_PARAMETER;
@@ -1265,7 +972,6 @@ _ebpf_driver_dispatch_request(
 
                 // Be aware: Input and output buffer point to the same memory.
                 if (minimum_reply_size > 0) {
-                    // Retrieve output buffer associated with the request object
                     status = WdfRequestRetrieveOutputBuffer(
                         request, output_buffer_length, &output_buffer, &actual_output_length);
                     if (!NT_SUCCESS(status)) {
@@ -1311,46 +1017,10 @@ _ebpf_driver_dispatch_request(
                 }
 
                 if (async) {
-                    WDF_OBJECT_ATTRIBUTES attributes;
-                    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, ebpf_driver_request_context_t);
-                    attributes.EvtCleanupCallback = _ebpf_driver_request_cleanup;
-                    ebpf_driver_request_context_t* context = NULL;
-                    status = WdfObjectAllocateContext(request, &attributes, (void**)&context);
-                    if (!NT_SUCCESS(status)) {
-                        goto Done;
-                    }
-                    ebpf_lock_create(&context->lock);
-                    context->initialized = true;
-                    context->scope = scope;
-                    context->request = request;
-                    context->file = file;
-                    context->input = input_buffer;
-                    context->output = output_buffer;
-                    context->input_length = (uint16_t)actual_input_length;
-                    context->output_length = (uint16_t)actual_output_length;
-                    context->operation = user_request->id;
-                    context->starting = true;
-                    ebpf_handle_t handle = ebpf_handle_invalid;
-                    ebpf_object_type_t type = EBPF_OBJECT_UNKNOWN;
-                    if (user_request->id == EBPF_OPERATION_MAP_ASYNC_QUERY) {
-                        handle = ((const ebpf_operation_map_async_query_request_t*)input_buffer)->map_handle;
-                        type = EBPF_OBJECT_MAP;
-                    } else if (user_request->id == EBPF_OPERATION_PROGRAM_TEST_RUN) {
-                        handle = ((const ebpf_operation_program_test_run_request_t*)input_buffer)->program_handle;
-                        type = EBPF_OBJECT_PROGRAM;
-                    }
-                    if (type != EBPF_OBJECT_UNKNOWN) {
-                        status = ebpf_result_to_ntstatus(
-                            EBPF_OBJECT_REFERENCE_BY_HANDLE(handle, type, &context->scope.referenced_object));
-                        if (!NT_SUCCESS(status)) {
-                            goto Done;
-                        }
-                    }
-                    status = WdfDeviceEnqueueRequest(device, request);
-                    if (NT_SUCCESS(status)) {
-                        return;
-                    }
-                    goto Done;
+                    WdfObjectReference(request);
+                    async_context = request;
+                    WdfRequestMarkCancelable(request, _ebpf_driver_io_device_control_cancel);
+                    wdf_request_ref_acquired = true;
                 }
 
                 status = ebpf_result_to_ntstatus(ebpf_core_invoke_protocol_handler(
@@ -1360,8 +1030,8 @@ _ebpf_driver_dispatch_request(
                     (uint16_t)actual_input_length,
                     user_reply,
                     (uint16_t)actual_output_length,
-                    NULL,
-                    NULL));
+                    async_context,
+                    _ebpf_driver_io_device_control_complete));
                 if (status != STATUS_SUCCESS && !EBPF_OPERATION_IS_NTSTATUS_ENUMERATION_END(user_request->id, status)) {
                     EBPF_LOG_NTSTATUS_API_FAILURE(
                         EBPF_TRACELOG_KEYWORD_ERROR, "ebpf_core_invoke_protocol_handler", status);
@@ -1381,9 +1051,13 @@ _ebpf_driver_dispatch_request(
 
 Done:
     if (status != STATUS_PENDING) {
-        // Legacy variable replies do not all set header.length. Warning replies carry retry information.
-        size_t length = (NT_SUCCESS(status) || status == STATUS_BUFFER_OVERFLOW) ? actual_output_length : 0;
-        WdfRequestCompleteWithInformation(request, status, length);
+        if (wdf_request_ref_acquired) {
+            ebpf_assert(status != STATUS_SUCCESS);
+            // Async operation failed. Remove cancellable marker.
+            (void)WdfRequestUnmarkCancelable(request);
+            WdfObjectDereference(request);
+        }
+        WdfRequestCompleteWithInformation(request, status, output_buffer_length);
     }
     return;
 }
