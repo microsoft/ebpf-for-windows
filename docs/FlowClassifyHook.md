@@ -46,7 +46,9 @@ policy decision. `ALLOW` and `NEED_MORE_DATA` are nonblocking results; `PEND` re
 - **Flow map:** A map whose memberships select flows for its attached stream or datagram classifier.
 - **Flow-map membership:** The relationship between one flow and one flow map, including its direction and pending
   flags. The membership activates the applicable classifier.
+- **Enrollment:** The establishment-time `sock_ops` decision to add the current flow to one or more flow maps.
 - **Payload indication:** One classification unit: an ordered stream-byte range or one logical datagram.
+- **Flow cleanup:** A final classifier invocation when its flow-map membership ends, used to release per-flow state.
 - **Logical datagram:** One UDP or non-error ICMP/ICMPv6 message presented as a single classification unit.
 - **Pending (`PEND`):** Retaining the current indication until an external decision provider completes the decision.
 - **Windows Filtering Platform (WFP):** The Windows network filtering framework used to receive flow and payload
@@ -72,16 +74,14 @@ Flow-map membership activates payload inspection:
    pauses the chain; and `BLOCK` is terminal for the flow.
 5. A finalized classifier receives one cleanup invocation after in-flight calls drain, then its membership is removed.
 
-```text
- flow established                           payload indication
-       |                                            |
-       v                                            v
- [sock_ops program]                         [extension flow state]
-       | ebpf_flow_map_track()                      |
-       v                                            v
- [flow map membership] ---- activates ----> [classifiers in attach order]
-                                                    |
-                                  ALLOW / BLOCK / NEED_MORE_DATA / PEND
+```mermaid
+flowchart LR
+    A[Flow established] --> B[sock_ops program]
+    B -->|"ebpf_flow_map_track()"| C[Flow-map membership]
+    C -->|activates| D[Classifiers in attach order]
+    E[Payload indication] --> F[Extension flow state]
+    F --> D
+    D --> G[ALLOW / BLOCK / NEED_MORE_DATA / PEND]
 ```
 
 A flow may belong to multiple flow maps, allowing independent classifiers to compose.
@@ -254,7 +254,10 @@ membership fails when the limit is reached.
 
 ### Program attachment
 
-Flow-classify programs attach to a flow-map FD. The link-returning API is:
+Flow-classify programs attach to a flow-map FD. `bpf_prog_attach()` uses an explicit stream or datagram attach type and
+zero flags; `bpf_prog_detach2()` removes the matching attachment.
+
+The link-returning API supports the same attachment with optional type selection:
 
 ```c
 /**
@@ -282,9 +285,6 @@ bpf_program__attach_flow_classify(
 `opts == NULL` or `BPF_ATTACH_TYPE_UNSPEC` uses the program's expected attach type. An explicit stream or datagram type
 selects that slot even when it differs from the expected type; any other type is rejected.
 
-The same program can attach through `bpf_prog_attach()` using the flow-map FD, an explicit stream or datagram attach
-type, and zero flags. `bpf_prog_detach2()` removes the matching attachment.
-
 A returned link retains the program and flow map until the link is detached or destroyed. An attachment created by
 `bpf_prog_attach()` is owned by the map and retains the program until detached or the map is destroyed.
 
@@ -307,7 +307,8 @@ Closing the map FD or removing a pin does not destroy the map while another refe
 ### Flow enrollment
 
 Before invoking the enrollment program, the extension captures the stable flow metadata and available flow-owner
-identity. The enrollment program uses the `sock_ops` context and existing helpers to select classifier maps:
+identity. The enrollment program uses the `sock_ops` context and existing helpers to choose the flow maps in which to
+enroll the current flow:
 
 - the process-ID component of `bpf_get_current_pid_tgid()` reports the captured initiating process;
 - `bpf_get_current_logon_id(context)` reports the captured initiating token's `AuthenticationId`; and
@@ -366,6 +367,7 @@ typedef enum _ebpf_flow_map_track_flag
 The function normalizes `DEFAULT` to `BOTH`. `ALLOW_PEND` is protocol-independent and declares during enrollment that
 the membership can return `PEND`. If any TCP membership declares it, the extension selects out-of-band stream
 processing before the first payload. Datagram processing remains inline until a classifier actually returns `PEND`.
+`ALLOW_PEND` does not itself pause traffic or notify the external decision provider.
 
 A repeated track operation with the same normalized flags is idempotent. Any different flags for an existing flow/map
 membership fail explicitly. Membership configuration is immutable for its lifetime.
@@ -392,8 +394,8 @@ Stream and datagram programs share one context:
  */
 typedef enum _ebpf_flow_classify_event
 {
-    EBPF_FLOW_CLASSIFY_EVENT_DATA,    /**< Payload is available for classification. */
-    EBPF_FLOW_CLASSIFY_EVENT_DELETED, /**< The classifier membership is being cleaned up. */
+    EBPF_FLOW_CLASSIFY_EVENT_PAYLOAD_INDICATION, /**< Payload is available for classification. */
+    EBPF_FLOW_CLASSIFY_EVENT_FLOW_CLEANUP,       /**< The classifier membership is being cleaned up. */
 } ebpf_flow_classify_event_t;
 
 /**
@@ -416,7 +418,7 @@ typedef struct _ebpf_flow_classify
     uint64_t track_flags;          /**< Normalized ebpf_flow_map_track_flag_t values for this membership. */
 
     uint32_t event;                   /**< One ebpf_flow_classify_event_t value. */
-    uint32_t direction;               /**< Current payload direction, or UNSPECIFIED for a deletion event. */
+    uint32_t direction;               /**< Current payload direction, or UNSPECIFIED for a flow-cleanup event. */
     uint32_t classify_metadata_flags; /**< Bitmask of ebpf_flow_classify_metadata_flag_t values. */
     uint8_t icmp_type;                /**< ICMP or ICMPv6 message type, if valid. */
     uint8_t icmp_code;                /**< ICMP or ICMPv6 message code, if valid. */
@@ -431,7 +433,7 @@ typedef struct _ebpf_flow_classify
 
 Field validity is:
 
-| Field group | `DATA` | `DELETED` |
+| Field group | `PAYLOAD_INDICATION` | `FLOW_CLEANUP` |
 | --- | --- | --- |
 | Stable metadata and `track_flags` | Valid according to `metadata.metadata_flags` | Same captured values |
 | `direction` | `INBOUND` or `OUTBOUND` | `UNSPECIFIED` |
@@ -439,8 +441,8 @@ Field validity is:
 | Payload | `0 <= data_end - data_start <= data_length` | Lengths are zero and pointers are `NULL` |
 | `missed_bytes` | WFP stream-gap count; zero for datagrams | Zero |
 
-Flow establishment uses the existing `sock_ops` invocation. Flow-classify programs receive `DATA` and
-membership-deletion events. A deletion event occurs exactly once per membership after its in-flight calls drain.
+Flow establishment uses the existing `sock_ops` invocation. Flow-classify programs receive payload-indication and
+flow-cleanup events. A flow-cleanup event occurs exactly once per membership after its in-flight calls drain.
 
 The context contains the same `process_id`, `logon_id`, and `is_admin` snapshot used during enrollment. Unavailable
 optional fields clear their validity flags and remain zero. `logon_id` is the initiating token's `AuthenticationId`
@@ -536,7 +538,7 @@ typedef enum _ebpf_flow_classify_action
  *
  * @param[in] context Flow metadata and the current payload or cleanup event.
  *
- * Return values are ignored for EBPF_FLOW_CLASSIFY_EVENT_DELETED.
+ * Return values are ignored for EBPF_FLOW_CLASSIFY_EVENT_FLOW_CLEANUP.
  *
  * @retval EBPF_FLOW_CLASSIFY_ALLOW Allow the current payload and finalize this classifier.
  * @retval EBPF_FLOW_CLASSIFY_BLOCK Block the flow and terminate all classifiers.
@@ -555,7 +557,7 @@ attachment order.
 
 - **ALLOW**
   - finalizes only the returning classifier; and
-  - gives it one final `DELETED` cleanup invocation after its in-flight invocations drain, then removes its membership.
+  - gives it one final `FLOW_CLEANUP` invocation after its in-flight invocations drain, then removes its membership.
 - **NEED_MORE_DATA**
   - keeps only the returning classifier active for future payload; and
   - does not hold, accumulate, replay, or partially permit the current payload.
@@ -565,7 +567,7 @@ attachment order.
 - **BLOCK**
   - stops the classifier chain immediately;
   - is terminal for the flow and blocks current and future payload;
-  - gives every active classifier one final `DELETED` cleanup invocation after in-flight invocations drain; and
+  - gives every active classifier one final `FLOW_CLEANUP` invocation after in-flight invocations drain; and
   - removes all memberships after cleanup but retains minimal enforcement state until WFP deletes the flow.
 
 `ALLOW` and `NEED_MORE_DATA` are nonblocking classifier results, not immediate WFP verdicts. The extension releases or
@@ -574,7 +576,7 @@ reinjects the indication only after the classifier chain completes and the flow 
 Direction controls whether a classifier is invoked, not the scope of its verdict. A classifier armed only for ingress
 can still block the whole flow.
 
-Programs release mutable per-flow state from the final `DELETED` invocation. Its return value is ignored.
+Programs release mutable per-flow state from the final `FLOW_CLEANUP` invocation. Its return value is ignored.
 
 When no active classifier remains on an ordinary flow, payload inspection is disarmed. Blocked and out-of-band flows
 retain their required enforcement state.
@@ -618,7 +620,7 @@ For each payload indication:
 
 WFP `flowDeleteFn` is the data-layer context-removal callback. It can result from natural flow teardown or explicit
 context removal after disarming. Natural deletion prevents new classifier invocations and gives each still-active
-classifier one `DELETED` event after in-flight invocations drain. Explicit removal does not repeat cleanup already
+classifier one `FLOW_CLEANUP` event after in-flight invocations drain. Explicit removal does not repeat cleanup already
 performed while disarming.
 
 Classifiers already removed after `ALLOW` or `BLOCK` are not called again. A blocked flow retains enforcement state
@@ -648,7 +650,8 @@ A flow map remains valid while file descriptors, pins, links, memberships, or pe
 - `NEED_MORE_DATA` releases the current range and does not request WFP buffering or replay. Programs retain any parser
   carry-over in their own maps.
 - `missed_bytes` is the WFP callout-level gap count before the current range. A nonzero value means stream continuity
-  was lost; it does not identify the missing bytes or an absolute stream position.
+  was lost; it does not identify the missing bytes or an absolute stream position. Every classifier receives the same
+  value for an indication; it is not accumulated per classifier.
 
 ### UDP and ICMP/ICMPv6
 
@@ -672,8 +675,9 @@ Datagram payload reinjected by this extension bypasses repeat classification.
 
 ## Pending flows
 
-`EBPF_FLOW_CLASSIFY_PEND` means withhold the current logical payload for an external decision. It is not equivalent to
-`NEED_MORE_DATA`. A membership declares this capability during enrollment with `EBPF_FLOW_MAP_TRACK_ALLOW_PEND`.
+`EBPF_FLOW_CLASSIFY_PEND` means withhold the current logical payload for one external decision. It is not equivalent to
+`NEED_MORE_DATA`, which permits the current payload and continues synchronous classification on future payload. A
+membership declares pending capability during enrollment with `EBPF_FLOW_MAP_TRACK_ALLOW_PEND`.
 
 When a classifier returns `PEND`:
 
@@ -686,9 +690,9 @@ When a classifier returns `PEND`:
    for future indications. Both resume the current chain at the next active classifier without rerunning earlier
    classifiers. `BLOCK` discards retained payload and terminates the flow.
 
-Timeout, retention or notification failure, quota exhaustion, and loss of the completion channel fail closed as
-`BLOCK`. Duplicate, stale, or unauthorized completions are rejected. Flow deletion cancels the decision, discards
-retained payload, and makes its identifier stale.
+Retention and notification are bounded. Timeout, retention or notification failure, quota exhaustion, and loss of the
+completion channel fail closed as `BLOCK`. Duplicate, stale, or unauthorized completions are rejected. Flow deletion
+cancels the decision, discards retained payload, and makes its identifier stale.
 
 The pending classifier remains referenced until completion or timeout; detaching it prevents new invocations and waits
 for the pending operation to finish.
@@ -727,8 +731,9 @@ completion principles in [Asynchronous Processing](AsyncProcessing.md).
 
 ## Verifier, ABI, and versioning
 
-- New extension functions use the BTF-resolved function mechanism. Its metadata restricts each function to its
-  supported program type and marks payload-access functions that invalidate verifier pointer proofs.
+- NetEbpfExt publishes both functions through one BTF-resolved-function provider. Per-function metadata restricts
+  `ebpf_flow_map_track()` to `sock_ops` and `ebpf_flow_classify_pull_data()` to flow-classify programs; the latter also
+  invalidates verifier pointer proofs.
 - `ebpf_flow_classify_t` is a fixed, verifier-described context whose metadata and direct payload region are read-only.
 - `ebpf_flow_classify_pull_data()` invalidates payload-derived pointer proofs, requiring programs to reload the context
   pointers and repeat bounds checks.
@@ -808,7 +813,7 @@ Offloaded indications follow the behavior described in [Pending flows](#pending-
 ### Teardown
 
 WFP invokes `flowDeleteFn` when an associated flow ends. The extension stops new classifier invocations, drains
-in-flight calls, sends final deletion events, removes memberships, and releases the flow context. Attachment removal
+in-flight calls, sends final flow-cleanup events, removes memberships, and releases the flow context. Attachment removal
 removes only that attachment's memberships. A blocked flow retains enough state to reject later payload until WFP
 deletes it.
 
