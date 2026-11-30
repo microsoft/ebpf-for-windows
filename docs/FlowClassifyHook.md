@@ -174,7 +174,7 @@ typedef enum _ebpf_flow_direction
 } ebpf_flow_direction_t;
 
 /**
- * @brief Contains stable metadata for one flow.
+ * @brief Contains metadata captured for one flow.
  */
 typedef struct _ebpf_flow_metadata
 {
@@ -214,7 +214,7 @@ typedef struct _ebpf_flow_metadata
  */
 typedef struct _ebpf_flow_map_value
 {
-    ebpf_flow_metadata_t metadata; /**< Stable flow metadata. */
+    ebpf_flow_metadata_t metadata; /**< Captured flow metadata. */
     uint64_t track_flags;          /**< Normalized ebpf_flow_map_track_flag_t values for this membership. */
 } ebpf_flow_map_value_t;
 ```
@@ -320,7 +320,7 @@ use local and remote ports; ICMP and ICMPv6 use type and code, respectively. All
 representation.
 
 Unavailable identity uses the existing helper failure values. Tracking copies the same captured values and validity
-into the flow's stable metadata, so map selection and later classification use one identity snapshot.
+into the flow metadata, so map selection and later classification use one identity snapshot.
 
 `ebpf_flow_map_track()` is a BTF-resolved function callable only from an active or passive establishment `sock_ops`
 invocation:
@@ -329,7 +329,7 @@ invocation:
 /**
  * @brief Tracks the current flow in a flow map and activates the map's classifier for that flow.
  *
- * The function uses the current flow identified by the supplied sock_ops context and captures its stable metadata.
+ * The function uses the current flow identified by the supplied sock_ops context and captures its flow metadata.
  *
  * @param[in] context Current sock_ops context identifying the flow to track.
  * @param[in] flow_map Flow map whose applicable classifier will inspect the flow.
@@ -408,14 +408,14 @@ typedef enum _ebpf_flow_classify_metadata_flag
 } ebpf_flow_classify_metadata_flag_t;
 
 /**
- * @brief Contains stable flow metadata and the payload for one flow-classify invocation.
+ * @brief Contains captured flow metadata and the payload for one flow-classify invocation.
  *
  * The verifier enforces read-only access to metadata and payload. Payload pointers are valid only for the duration of
  * the current invocation and can be invalidated by ebpf_flow_classify_pull_data().
  */
 typedef struct _ebpf_flow_classify
 {
-    ebpf_flow_metadata_t metadata; /**< Stable flow metadata. */
+    ebpf_flow_metadata_t metadata; /**< Captured flow metadata. */
     uint64_t track_flags;          /**< Normalized ebpf_flow_map_track_flag_t values for this membership. */
 
     uint32_t event;                   /**< One ebpf_flow_classify_event_t value. */
@@ -436,7 +436,7 @@ Field validity is:
 
 | Field group | `PAYLOAD_INDICATION` | `FLOW_CLEANUP` |
 | --- | --- | --- |
-| Stable metadata and `track_flags` | Valid according to `metadata.metadata_flags` | Same captured values |
+| Flow metadata and `track_flags` | Valid according to `metadata.metadata_flags` | Same captured values |
 | `direction` | `INBOUND` or `OUTBOUND` | `UNSPECIFIED` |
 | ICMP metadata | Valid only when its classify flag is set | Zero |
 | Payload | `0 <= data_end - data_start <= data_length` | Lengths are zero and pointers are `NULL` |
@@ -586,7 +586,7 @@ retain their required enforcement state.
 
 ### Enrollment
 
-At ALE flow establishment, the extension captures stable flow metadata and runs the enrollment process described in
+At ALE flow establishment, the extension captures flow metadata and runs the enrollment process described in
 [Flow enrollment](#flow-enrollment). If no membership is activated, payload inspection is not armed.
 
 TCP flows require the map's stream classifier. UDP and non-error ICMP/ICMPv6 flows require its datagram classifier.
@@ -724,7 +724,7 @@ completion principles in [Asynchronous Processing](AsyncProcessing.md).
 - A flow-map handle grants metadata observation and classifier-attachment authority.
 - eBPF programs cannot use standard map CRUD on flow maps.
 - Link attachments retain their maps; every attachment retains its program and owns its memberships.
-- Token-derived identity is captured before enrollment, used by the enrollment helpers, and copied into stable flow
+- Token-derived identity is captured before enrollment, used by the enrollment helpers, and copied into flow
   metadata; no raw token pointer is exposed or retained.
 - `max_entries` bounds map membership. Allocation, system flow state, payload linearization, and pending retention
   remain separately bounded and fail explicitly.
@@ -753,7 +753,7 @@ completion principles in [Asynchronous Processing](AsyncProcessing.md).
 
 | Purpose | WFP layer |
 | --- | --- |
-| Flow enrollment and stable metadata capture | `ALE_FLOW_ESTABLISHED_V4/V6` |
+| Flow enrollment and metadata capture | `ALE_FLOW_ESTABLISHED_V4/V6` |
 | TCP payload classification | `STREAM_V4/V6` |
 | UDP and non-error ICMP/ICMPv6 classification | `DATAGRAM_DATA_V4/V6` |
 
