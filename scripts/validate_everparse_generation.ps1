@@ -183,12 +183,16 @@ try {
     $previous_wdk_target_platform = $env:_EbpfWdkTargetPlatform
     try {
         $env:_EbpfWdkTargetPlatform = $Platform
-        Invoke-BuildTool -FilePath $msbuild_path -Arguments @(
-            "/m",
-            "ebpf-for-windows.slnx",
-            "/t:restore",
-            "/p:Platform=$Platform"
-        )
+        foreach ($unit in $selected_units) {
+                Invoke-BuildTool -FilePath $msbuild_path -Arguments @(
+                    "/m",
+                    $unit.project,
+                    "/t:restore",
+                    "/p:Configuration=$Configuration",
+                    "/p:Platform=$Platform",
+                    "/p:SolutionDir=$solution_dir"
+                )
+        }
     } finally {
         if ($null -eq $previous_wdk_target_platform) {
             Remove-Item Env:_EbpfWdkTargetPlatform -ErrorAction SilentlyContinue
