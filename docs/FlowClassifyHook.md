@@ -160,6 +160,8 @@ typedef enum _ebpf_flow_metadata_flag
     EBPF_FLOW_METADATA_PROCESS_ID_VALID = 1 << 1, /**< The process identifier is valid. */
     EBPF_FLOW_METADATA_LOGON_ID_VALID = 1 << 2, /**< The logon identifier is valid. */
     EBPF_FLOW_METADATA_ADMIN_VALID = 1 << 3, /**< The administrator status is valid. */
+    EBPF_FLOW_METADATA_ICMP_TYPE_CODE_VALID =
+        1 << 4, /**< The ICMP or ICMPv6 flow-creation type and code are valid. */
 } ebpf_flow_metadata_flag_t;
 
 /**
@@ -199,11 +201,23 @@ typedef struct _ebpf_flow_metadata
     uint32_t data_path;      /**< One ebpf_flow_classify_data_path_t value. */
     uint32_t metadata_flags; /**< Bitmask of ebpf_flow_metadata_flag_t values. */
 
-    uint16_t local_port;   /**< Local TCP or UDP port in network byte order, if valid. */
-    uint16_t remote_port;  /**< Remote TCP or UDP port in network byte order, if valid. */
-    uint8_t protocol;      /**< IP protocol number. */
-    uint8_t is_admin;      /**< 1 if the initiating token is an administrator, otherwise 0, if valid. */
-    uint8_t reserved[2];   /**< Reserved; set to zero. */
+    union
+    {
+        struct
+        {
+            uint16_t local_port;  /**< Local TCP or UDP port in network byte order, if valid. */
+            uint16_t remote_port; /**< Remote TCP or UDP port in network byte order, if valid. */
+        };
+        struct
+        {
+            uint8_t original_icmp_type; /**< ICMP or ICMPv6 type that established the flow, if valid. */
+            uint8_t original_icmp_code; /**< ICMP or ICMPv6 code that established the flow, if valid. */
+            uint8_t icmp_reserved[2];   /**< Reserved; set to zero. */
+        };
+    };
+    uint8_t protocol;    /**< IP protocol number. */
+    uint8_t is_admin;    /**< 1 if the initiating token is an administrator, otherwise 0, if valid. */
+    uint8_t reserved[2]; /**< Reserved; set to zero. */
 } ebpf_flow_metadata_t;
 
 /**
@@ -220,11 +234,13 @@ typedef struct _ebpf_flow_map_value
 ```
 
 The field ordering groups identifiers, addresses, fixed-width flow attributes, and compact transport and identity
-fields while preserving natural alignment. The layout is not packed.
+fields while preserving natural alignment. `EBPF_FLOW_METADATA_PORTS_VALID` and
+`EBPF_FLOW_METADATA_ICMP_TYPE_CODE_VALID` are mutually exclusive and select the valid union member. The layout is not
+packed. For ICMP, the union records the message that established the bidirectional ALE flow; the classification context
+separately reports the current message's type and code.
 
 The value does not contain a verdict, pending state, retained payload, writable scratch, or WFP pointers. Classifiers
-store mutable parser or policy state in ordinary program maps keyed by `flow_id`. ICMP type and code are per-message
-metadata and appear only in the classification context.
+store mutable parser or policy state in ordinary program maps keyed by `flow_id`.
 
 An eBPF program declares a flow map using the normal BTF map syntax:
 
@@ -316,8 +332,8 @@ flow-owner identity that may be useful in that decision:
 - `bpf_is_current_admin(context)` evaluates the captured initiating token.
 
 During enrollment, `protocol` determines how `bpf_sock_ops_t.local_port` and `remote_port` are interpreted. TCP and UDP
-use local and remote ports; ICMP and ICMPv6 use type and code, respectively. All use the existing network-byte-order
-representation.
+use network-byte-order ports. ICMP and ICMPv6 use WFP's aliased type and code fields, which tracking normalizes into the
+8-bit flow metadata fields.
 
 Unavailable identity uses the existing helper failure values. Tracking copies the same captured values and validity
 into the flow metadata, so map selection and later classification use one identity snapshot.
@@ -404,7 +420,7 @@ typedef enum _ebpf_flow_classify_event
  */
 typedef enum _ebpf_flow_classify_metadata_flag
 {
-    EBPF_FLOW_CLASSIFY_METADATA_ICMP_TYPE_CODE_VALID = 1 << 0, /**< The ICMP type and code are valid. */
+    EBPF_FLOW_CLASSIFY_METADATA_ICMP_TYPE_CODE_VALID = 1 << 0, /**< The current ICMP type and code are valid. */
 } ebpf_flow_classify_metadata_flag_t;
 
 /**
@@ -421,14 +437,13 @@ typedef struct _ebpf_flow_classify
     uint32_t event;                   /**< One ebpf_flow_classify_event_t value. */
     uint32_t direction;               /**< Current payload direction, or UNSPECIFIED for a flow-cleanup event. */
     uint32_t classify_metadata_flags; /**< Bitmask of ebpf_flow_classify_metadata_flag_t values. */
-    uint8_t icmp_type;                /**< ICMP or ICMPv6 message type, if valid. */
-    uint8_t icmp_code;                /**< ICMP or ICMPv6 message code, if valid. */
+    uint8_t icmp_type;                /**< Current ICMP or ICMPv6 message type, if valid. */
+    uint8_t icmp_code;                /**< Current ICMP or ICMPv6 message code, if valid. */
     uint8_t reserved[2];              /**< Reserved; set to zero. */
 
-    uint64_t data_length;  /**< Total logical payload length for this invocation. */
-    uint64_t missed_bytes; /**< Stream bytes hidden by higher-weight filters since the previous invocation. */
-    uint8_t* data_start;   /**< Start of the directly accessible payload span. */
-    uint8_t* data_end;     /**< End of the directly accessible payload span. */
+    uint64_t data_length; /**< Total logical payload length for this invocation. */
+    uint8_t* data_start;  /**< Start of the directly accessible payload span. */
+    uint8_t* data_end;    /**< End of the directly accessible payload span. */
 } ebpf_flow_classify_t;
 ```
 
@@ -438,9 +453,8 @@ Field validity is:
 | --- | --- | --- |
 | Flow metadata and `track_flags` | Valid according to `metadata.metadata_flags` | Same captured values |
 | `direction` | `INBOUND` or `OUTBOUND` | `UNSPECIFIED` |
-| ICMP metadata | Valid only when its classify flag is set | Zero |
+| Current ICMP metadata | Valid only when its classify flag is set | Zero |
 | Payload | `0 <= data_end - data_start <= data_length` | Lengths are zero and pointers are `NULL` |
-| `missed_bytes` | WFP stream-gap count; zero for datagrams | Zero |
 
 Flow establishment uses the existing `sock_ops` invocation. Flow-classify programs receive payload-indication and
 flow-cleanup events. A flow-cleanup event occurs exactly once per membership after its in-flight calls drain.
@@ -650,9 +664,6 @@ A flow map remains valid while file descriptors, pins, links, memberships, or pe
   the full range.
 - `NEED_MORE_DATA` releases the current range and does not request WFP buffering or replay. Programs retain any parser
   carry-over in their own maps.
-- `missed_bytes` is the WFP callout-level gap count before the current range. A nonzero value means stream continuity
-  was lost; it does not identify the missing bytes or an absolute stream position. Every classifier receives the same
-  value for an indication; it is not accumulated per classifier.
 
 ### UDP and ICMP/ICMPv6
 
@@ -662,7 +673,7 @@ currently planned. ICMP error-layer classification is not defined pending requir
 - one invocation receives one logical UDP datagram or ICMP/ICMPv6 message;
 - inbound and outbound offsets are normalized to one direction-independent payload contract;
 - UDP payload begins after the UDP header;
-- ICMP payload begins after the base ICMP/ICMPv6 header, with type and code in metadata;
+- ICMP payload begins after the base ICMP/ICMPv6 header, with current type and code in invocation metadata;
 - WFP provides the complete transport-layer message; the extension does not perform IP fragment reassembly.
 
 **Open question:** Whether ICMP payload should instead begin at the base ICMP/ICMPv6 header.
@@ -675,6 +686,11 @@ results are nonblocking, the original offloaded indication passes unchanged.
 Datagram payload reinjected by this extension bypasses repeat classification.
 
 ## Pending flows
+
+This section describes the required flow-classify pending behavior. **The completion-channel API, notification
+structures, queueing, retention limits, teardown, and reinjection mechanics remain to be specified separately.** They
+must follow the lifetime, authorization, cancellation, resource-limit, and exactly-once completion principles in
+[Async Processing at SOCK_ADDR](AsyncProcessing.md).
 
 `EBPF_FLOW_CLASSIFY_PEND` means withhold the current logical payload for one external decision. It is not equivalent to
 `NEED_MORE_DATA`, which permits the current payload and continues synchronous classification on future payload. A
@@ -711,10 +727,6 @@ Completion resumes at the pending datagram and processes the remaining datagrams
 
 WFP prohibits cloning and reinjecting an inbound URO indication. Until a compatible retention mechanism is defined,
 returning `PEND` for inbound URO is treated as `BLOCK`.
-
-This document defines the required pending behavior. Notification structures, queueing, teardown, and reinjection
-mechanics are specified separately and must follow the lifetime, authorization, cancellation, and exactly-once
-completion principles in [Asynchronous Processing](AsyncProcessing.md).
 
 ## Security and resource management
 
@@ -786,10 +798,8 @@ indication and later indications are then blocked and retained.
 ### Payload handling and ordering
 
 WFP orders stream callouts through its waterfall. Replacement data injected by a callout in a higher-weight sublayer
-is visible to flow classification; modifications made afterward are not reindicated to it. Bytes a higher-weight filter
-prevents the hook from processing contribute to `missed_bytes`.
+is visible to flow classification; modifications made afterward are not reindicated to it.
 
-The stream callout receives `FWPS_STREAM_CALLOUT_IO_PACKET`; its `missedBytes` value is exposed as `missed_bytes`.
 WFP's `streamDataOffset` is reserved for system use, so the extension does not expose an absolute stream offset.
 `ebpf_flow_classify_pull_data()` materializes only the requested prefix from chained payload storage.
 
@@ -833,15 +843,15 @@ deletes it.
 
 ### VM / live network stack
 
-- TCP enrollment, ordered stream delivery, discontinuity, lazy payload access, allow, block, and need-more-data;
+- TCP enrollment, ordered stream delivery, lazy payload access, allow, block, and need-more-data;
 - multiple classifier maps and deterministic attachment order;
-- stream-gap reporting and WFP waterfall visibility with an additional modifying callout;
+- WFP waterfall visibility with an additional modifying callout;
 - concurrent invocation without holding a lock across eBPF execution;
 - persistent whole-flow blocking for stream and datagram traffic;
 - natural flow deletion, explicit context removal, attachment removal, and map deletion cleanup;
 - process/logon/admin identity validity and stability;
 - direction reporting and program-side filtering;
-- UDP and ICMP/ICMPv6 enrollment metadata, payload boundaries, and per-message metadata;
+- UDP payload boundaries and ICMP/ICMPv6 flow-creation metadata, current-message metadata, and payload boundaries;
 - USO/URO logical-datagram ordering, membership changes within a batch, and unchanged synchronous pass-through;
 - whole-indication `BLOCK` and `PEND`, and fail-closed inbound-URO `PEND`;
 - self-injected datagram bypass and third-party datagram reinjection behavior;
