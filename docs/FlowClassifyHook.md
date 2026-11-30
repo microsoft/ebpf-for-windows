@@ -75,13 +75,13 @@ Flow-map membership activates payload inspection:
 5. A finalized classifier receives one cleanup invocation after in-flight calls drain, then its membership is removed.
 
 ```mermaid
-flowchart LR
-    A[Flow established] --> B[sock_ops program]
-    B -->|"ebpf_flow_map_track()"| C[Flow-map membership]
-    C -->|activates| D[Classifiers in attach order]
-    E[Payload indication] --> F[Extension flow state]
-    F --> D
-    D --> G[ALLOW / BLOCK / NEED_MORE_DATA / PEND]
+flowchart TB
+    A["Flow<br/>established"] --> B["sock_ops<br/>program"]
+    B -->|"ebpf_flow_map_track()"| C["Flow-map<br/>membership"]
+    D["Payload<br/>indication"] --> E["Extension<br/>flow state"]
+    C --> F["Classifiers<br/>in attach order"]
+    E --> F
+    F --> G["ALLOW / BLOCK<br/>NEED_MORE_DATA / PEND"]
 ```
 
 A flow may belong to multiple flow maps, allowing independent classifiers to compose.
@@ -306,9 +306,10 @@ Closing the map FD or removing a pin does not destroy the map while another refe
 
 ### Flow enrollment
 
-Before invoking the enrollment program, the extension captures the stable flow metadata and available flow-owner
-identity. The enrollment program uses the `sock_ops` context and existing helpers to choose the flow maps in which to
-enroll the current flow:
+Before invoking the enrollment program, the extension captures flow metadata and available flow-owner identity. The
+enrollment program can use the `sock_ops` context and existing helpers to decide whether the flow needs classification,
+then enroll it in one or more flow maps with `ebpf_flow_map_track()`. The following helpers provide additional
+flow-owner identity that may be useful in that decision:
 
 - the process-ID component of `bpf_get_current_pid_tgid()` reports the captured initiating process;
 - `bpf_get_current_logon_id(context)` reports the captured initiating token's `AuthenticationId`; and
