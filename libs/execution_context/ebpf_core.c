@@ -1333,14 +1333,8 @@ _ebpf_core_protocol_program_test_run(
         context_size_out = 0;
     }
 
-    if (context->referenced_object != NULL) {
-        program = (ebpf_program_t*)context->referenced_object;
-        EBPF_OBJECT_ACQUIRE_REFERENCE((ebpf_core_object_t*)program);
-        retval = EBPF_SUCCESS;
-    } else {
-        retval = EBPF_OBJECT_REFERENCE_BY_HANDLE(
-            request->program_handle, EBPF_OBJECT_PROGRAM, (ebpf_core_object_t**)&program);
-    }
+    retval =
+        EBPF_OBJECT_REFERENCE_BY_HANDLE(request->program_handle, EBPF_OBJECT_PROGRAM, (ebpf_core_object_t**)&program);
     if (retval != EBPF_SUCCESS) {
         goto Done;
     }
@@ -2349,13 +2343,7 @@ _ebpf_core_protocol_map_async_query(
     uint32_t index = 0;
 
     ebpf_result_t result;
-    if (context->referenced_object != NULL) {
-        map = (ebpf_map_t*)context->referenced_object;
-        EBPF_OBJECT_ACQUIRE_REFERENCE((ebpf_core_object_t*)map);
-        result = EBPF_SUCCESS;
-    } else {
-        result = EBPF_OBJECT_REFERENCE_BY_HANDLE(request->map_handle, EBPF_OBJECT_MAP, (ebpf_core_object_t**)&map);
-    }
+    result = EBPF_OBJECT_REFERENCE_BY_HANDLE(request->map_handle, EBPF_OBJECT_MAP, (ebpf_core_object_t**)&map);
     EBPF_BAIL_ON_OBJECT_REF_ERROR(EBPF_TRACELOG_KEYWORD_BASE, result, request->map_handle, Exit);
 
     index = request->index;
@@ -3162,11 +3150,10 @@ static ebpf_result_t
 _ebpf_core_protocol_set_namespace(
     _In_ const ebpf_request_context_t* context, _In_ const ebpf_operation_set_namespace_request_t* request)
 {
-    if (context->namespace_target == NULL) {
-        return EBPF_INVALID_STATE;
-    }
-    ebpf_namespace_state_set(context->namespace_target, &request->namespace_id);
-    return EBPF_SUCCESS;
+    UNREFERENCED_PARAMETER(context);
+    UNREFERENCED_PARAMETER(request);
+    // SET_NAMESPACE is handled at the driver/test layer before reaching the protocol handler.
+    return EBPF_OPERATION_NOT_SUPPORTED;
 }
 
 static ebpf_result_t

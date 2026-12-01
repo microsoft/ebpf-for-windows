@@ -51,7 +51,6 @@ struct test_control_file
 {
     ebpf_namespace_state_t state;
     test_control_file() { ebpf_namespace_state_initialize(&state); }
-    ~test_control_file() { ebpf_namespace_state_destroy(&state); }
 };
 static std::map<HANDLE, std::shared_ptr<test_control_file>> _control_files;
 static std::atomic<uintptr_t> _next_control_file{0x12345678};
@@ -587,6 +586,19 @@ GlueDeviceIoControl(
 
     if (!async) {
         ebpf_namespace_state_capture(&file->state, &context);
+
+        // Handle SET_NAMESPACE directly at the test layer.
+        if (request_id == EBPF_OPERATION_SET_NAMESPACE) {
+            if (input_buffer_size != sizeof(ebpf_operation_set_namespace_request_t) ||
+                user_request->length != sizeof(ebpf_operation_set_namespace_request_t) || output_buffer_size != 0) {
+                result = EBPF_INVALID_ARGUMENT;
+                goto Fail;
+            }
+            ebpf_namespace_state_set(
+                &file->state,
+                &reinterpret_cast<const ebpf_operation_set_namespace_request_t*>(local_input_buffer)->namespace_id);
+            return TRUE;
+        }
     }
     result = ebpf_core_invoke_protocol_handler(
         &context,

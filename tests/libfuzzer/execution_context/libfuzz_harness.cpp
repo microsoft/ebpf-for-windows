@@ -496,11 +496,6 @@ fuzz_ioctl(std::vector<uint8_t>& random_buffer)
                                                      : &_namespace_fuzz_default;
     ebpf_namespace_state_t file_state;
     ebpf_namespace_state_initialize(&file_state);
-    struct file_state_cleanup
-    {
-        ebpf_namespace_state_t* state;
-        ~file_state_cleanup() { ebpf_namespace_state_destroy(state); }
-    } cleanup{&file_state};
     ebpf_namespace_state_set(&file_state, selected_namespace);
     ebpf_request_context_t context = {};
     ebpf_namespace_state_capture(&file_state, &context);
@@ -579,16 +574,29 @@ fuzz_ioctl(std::vector<uint8_t>& random_buffer)
         }
     }
 
-    // Intentionally ignoring minimum_request_size and minimum_reply_size.
-    result = ebpf_core_invoke_protocol_handler(
-        &context,
-        operation_id,
-        random_buffer.data(),
-        static_cast<uint16_t>(random_buffer.size()),
-        reply.size() ? reply.data() : nullptr,
-        static_cast<uint16_t>(reply.size()),
-        async ? &async : nullptr,
-        async ? &fuzz_async_completion : nullptr);
+    // Handle SET_NAMESPACE directly on the file state, matching the driver layer.
+    if (operation_id == EBPF_OPERATION_SET_NAMESPACE) {
+        if (random_buffer.size() != sizeof(ebpf_operation_set_namespace_request_t) ||
+            header->length != sizeof(ebpf_operation_set_namespace_request_t) || reply_buffer_length != 0) {
+            result = EBPF_INVALID_ARGUMENT;
+        } else {
+            ebpf_namespace_state_set(
+                &file_state,
+                &reinterpret_cast<const ebpf_operation_set_namespace_request_t*>(random_buffer.data())->namespace_id);
+            result = EBPF_SUCCESS;
+        }
+    } else {
+        // Intentionally ignoring minimum_request_size and minimum_reply_size.
+        result = ebpf_core_invoke_protocol_handler(
+            &context,
+            operation_id,
+            random_buffer.data(),
+            static_cast<uint16_t>(random_buffer.size()),
+            reply.size() ? reply.data() : nullptr,
+            static_cast<uint16_t>(reply.size()),
+            async ? &async : nullptr,
+            async ? &fuzz_async_completion : nullptr);
+    }
 
     ebpf_request_context_t after = {};
     ebpf_namespace_state_capture(&file_state, &after);

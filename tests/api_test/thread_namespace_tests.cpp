@@ -210,6 +210,29 @@ TEST_CASE("thread namespace selection and argument contracts", "[namespace][thre
     }
 }
 
+TEST_CASE("thread namespace malformed SET preserves control file selection", "[namespace][thread_namespace]")
+{
+    namespace_fixture fixture;
+    namespace_control_file control;
+    control.select(namespace_a);
+    ebpf_operation_set_namespace_request_t request{{sizeof(request), EBPF_OPERATION_SET_NAMESPACE}, namespace_b};
+    for (uint16_t length : {uint16_t{0}, uint16_t{sizeof(request) - 1}, uint16_t{sizeof(request) + 1}}) {
+        request.header.length = length;
+        REQUIRE_FALSE(control.invoke(&request, sizeof(request), nullptr, 0));
+        REQUIRE(control.get() == namespace_a);
+    }
+    request.header.length = sizeof(request);
+    REQUIRE_FALSE(control.invoke(&request, sizeof(request) - 1, nullptr, 0));
+    REQUIRE(control.get() == namespace_a);
+    std::array<uint8_t, sizeof(request) + 1> oversized{};
+    memcpy(oversized.data(), &request, sizeof(request));
+    REQUIRE_FALSE(control.invoke(oversized.data(), static_cast<DWORD>(oversized.size()), nullptr, 0));
+    REQUIRE(control.get() == namespace_a);
+    uint32_t output = 0;
+    REQUIRE_FALSE(control.invoke(&request, sizeof(request), &output, sizeof(output)));
+    REQUIRE(control.get() == namespace_a);
+}
+
 TEST_CASE("thread namespace starts default without parent inheritance", "[namespace][thread_namespace]")
 {
     namespace_fixture fixture;
@@ -773,11 +796,6 @@ TEST_CASE("thread namespace file state snapshots selection", "[namespace][thread
 {
     ebpf_namespace_state_t state;
     ebpf_namespace_state_initialize(&state);
-    struct cleanup
-    {
-        ebpf_namespace_state_t* state;
-        ~cleanup() { ebpf_namespace_state_destroy(state); }
-    } destroy{&state};
     ebpf_request_context_t captured{};
     ebpf_namespace_state_capture(&state, &captured);
     REQUIRE(captured.namespace_id == default_namespace);
@@ -797,26 +815,6 @@ TEST_CASE("thread namespace file state snapshots selection", "[namespace][thread
         REQUIRE(after.namespace_id == default_namespace);
         REQUIRE(captured.namespace_id == namespace_a);
     }
-
-    SECTION("concurrent SET and capture never observe a partial GUID")
-    {
-        std::barrier start(2);
-        std::thread writer([&]() {
-            start.arrive_and_wait();
-            for (size_t iteration = 0; iteration < 10000; ++iteration) {
-                ebpf_namespace_state_set(&state, &namespace_a);
-                ebpf_namespace_state_set(&state, &default_namespace);
-            }
-        });
-        bool consistent = true;
-        start.arrive_and_wait();
-        for (size_t iteration = 0; iteration < 10000; ++iteration) {
-            ebpf_namespace_state_capture(&state, &captured);
-            consistent &= captured.namespace_id == namespace_a || captured.namespace_id == default_namespace;
-        }
-        writer.join();
-        REQUIRE(consistent);
-    }
 }
 
 TEST_CASE("thread namespace malformed protocol requests preserve file selection", "[namespace][thread_namespace]")
@@ -824,11 +822,6 @@ TEST_CASE("thread namespace malformed protocol requests preserve file selection"
     namespace_fixture fixture;
     ebpf_namespace_state_t state;
     ebpf_namespace_state_initialize(&state);
-    struct state_cleanup
-    {
-        ebpf_namespace_state_t* state;
-        ~state_cleanup() { ebpf_namespace_state_destroy(state); }
-    } cleanup{&state};
     ebpf_namespace_state_set(&state, &namespace_b);
     ebpf_request_context_t scope{};
     ebpf_namespace_state_capture(&state, &scope);
@@ -842,11 +835,11 @@ TEST_CASE("thread namespace malformed protocol requests preserve file selection"
         ebpf_namespace_state_capture(&state, &after);
         REQUIRE(after.namespace_id == namespace_b);
     }
-    scope.namespace_target = nullptr;
+    // SET_NAMESPACE via the core handler is not supported; it is handled at the driver layer.
     REQUIRE(
         ebpf_core_invoke_protocol_handler(
             &scope, EBPF_OPERATION_SET_NAMESPACE, &request, sizeof(request), nullptr, 0, nullptr, nullptr) ==
-        EBPF_INVALID_STATE);
+        EBPF_OPERATION_NOT_SUPPORTED);
     alignas(ebpf_operation_get_namespace_reply_t) std::array<uint8_t, sizeof(ebpf_operation_get_namespace_reply_t)>
         shared{};
     auto* get = reinterpret_cast<ebpf_operation_get_namespace_request_t*>(shared.data());

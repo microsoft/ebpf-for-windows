@@ -835,7 +835,6 @@ _ebpf_driver_file_close(WDFFILEOBJECT wdf_file_object)
     ebpf_core_close_context(file_object->FsContext2);
     ebpf_file_context_t* context = _ebpf_driver_get_file_context(wdf_file_object);
     if (context->initialized) {
-        ebpf_namespace_state_destroy(&context->namespace_state);
         context->initialized = false;
     }
 }
@@ -961,6 +960,21 @@ _ebpf_driver_io_device_control(
                     ebpf_file_context_t* file_context = _ebpf_driver_get_file_context(file);
                     if (file_context->initialized && WdfFileObjectWdmGetFileObject(file)->FsContext2 == NULL) {
                         ebpf_namespace_state_capture(&file_context->namespace_state, &scope);
+
+                        // Handle SET_NAMESPACE directly at the driver level.
+                        if (user_request->id == EBPF_OPERATION_SET_NAMESPACE) {
+                            if (actual_input_length != sizeof(ebpf_operation_set_namespace_request_t) ||
+                                user_request->length != sizeof(ebpf_operation_set_namespace_request_t) ||
+                                output_buffer_length != 0) {
+                                status = STATUS_INVALID_PARAMETER;
+                                goto Done;
+                            }
+                            ebpf_namespace_state_set(
+                                &file_context->namespace_state,
+                                &((const ebpf_operation_set_namespace_request_t*)user_request)->namespace_id);
+                            status = STATUS_SUCCESS;
+                            goto Done;
+                        }
                     }
                 }
 
