@@ -177,9 +177,8 @@ $commands = @(
     "nuget restore installer\packages.config -PackagesDirectory packages"
 )
 
-# When switching between Visual Studio versions, an existing CMake build directory configured with a
-# different generator cannot be reused (CMake errors on a generator mismatch). Remove any such stale
-# build directory so it is regenerated with the selected generator.
+# CMake build directories cannot be reused after changing the generator, architecture, or workspace path.
+# Remove stale build directories so they are regenerated for the current configuration and location.
 function Clear-StaleCMakeBuildDir {
     param([string]$BuildDir, [string]$Generator, [string]$Architecture)
     $cachePath = Join-Path $BuildDir "CMakeCache.txt"
@@ -188,9 +187,17 @@ function Clear-StaleCMakeBuildDir {
             Select-Object -First 1).Matches.Groups[1].Value
         $cachedArchitecture = (Select-String -Path $cachePath -Pattern '^CMAKE_GENERATOR_PLATFORM:INTERNAL=(.*)$' |
             Select-Object -First 1).Matches.Groups[1].Value
+        $cachedBuildDir = Select-String -Path $cachePath -Pattern '^CMAKE_CACHEFILE_DIR:INTERNAL=(.*)$' |
+            Select-Object -First 1 | ForEach-Object { $_.Matches.Groups[1].Value.Replace('/', '\').TrimEnd('\') }
+        $cachedSourceDir = Select-String -Path $cachePath -Pattern '^CMAKE_HOME_DIRECTORY:INTERNAL=(.*)$' |
+            Select-Object -First 1 | ForEach-Object { $_.Matches.Groups[1].Value.Replace('/', '\').TrimEnd('\') }
+        $currentBuildDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BuildDir).TrimEnd('\')
+        $currentSourceDir = Split-Path -Parent $currentBuildDir
         if (($cachedGenerator -and ($cachedGenerator -ne $Generator)) -or
-            ($cachedArchitecture -and ($cachedArchitecture -ine $Architecture))) {
-            Write-Host "Removing stale CMake build dir '$BuildDir' (generator '$cachedGenerator', architecture '$cachedArchitecture'; requested '$Generator', '$Architecture')."
+            ($cachedArchitecture -and ($cachedArchitecture -ine $Architecture)) -or
+            ($cachedBuildDir -and ($cachedBuildDir -ine $currentBuildDir)) -or
+            ($cachedSourceDir -and ($cachedSourceDir -ine $currentSourceDir))) {
+            Write-Host "Removing stale CMake build dir '$BuildDir' (generator '$cachedGenerator', architecture '$cachedArchitecture', build '$cachedBuildDir', source '$cachedSourceDir'; requested '$Generator', '$Architecture', '$currentBuildDir', '$currentSourceDir')."
             Remove-Item $BuildDir -Recurse -Force
         }
     }
