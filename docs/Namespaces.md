@@ -198,12 +198,12 @@ config.FileObjectClass = WdfFileObjectWdfCannotUseFsContexts;
 ```
 
 `WdfFileObjectWdfCannotUseFsContexts` tells WDF not to store its framework
-pointer in the kernel `FILE_OBJECT`'s `FsContext` or `FsContext2` fields. This
-is necessary because ebpfcore already uses `FsContext2` to store a direct
-pointer to a BPF object when creating object handles (`ebpf_handle_create`
-calls `ZwCreateFile` on the device and stores the object in
-`file_object->FsContext2`). WDF uses an internal lookup table instead, which
-adds a minor per-request lookup cost but avoids field conflicts.
+pointer in the kernel `FILE_OBJECT`'s `FsContext` or `FsContext2` fields,
+leaving both available to the driver. This is compatible with ebpfcore's
+existing use of `FsContext2` to store a direct pointer to a BPF object:
+`ebpf_handle_create` calls `ZwCreateFile` on the device and stores the object
+in `file_object->FsContext2`. The namespace GUID is stored separately in the
+WDF context space configured above, not in either `FsContext` field.
 
 ### File context creation (CreateFile)
 
@@ -214,7 +214,7 @@ When user mode calls `CreateFile` on `\\.\EbpfIoDevice`:
 2. WDF creates a WDFFILEOBJECT and allocates ebpf_file_context_t alongside it
      (automatic — configured by WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE above)
 3. WDF calls EvtDeviceFileCreate (_ebpf_driver_file_create):
-     → initializes the spinlock and sets namespace_id to GUID_NULL
+     → sets namespace_id to GUID_NULL
      → sets initialized = true
      → completes the create request with STATUS_SUCCESS
 4. CreateFile returns a HANDLE to user mode
@@ -224,22 +224,23 @@ Each thread's synchronous device handle in `ebpfapi.dll` is a separate
 `CreateFile` call, so each gets its own `FILE_OBJECT` → `WDFFILEOBJECT` →
 `ebpf_file_context_t` → independent namespace GUID.
 
-The `initialized` flag guards `EvtFileClose`: WDF can call close even if
-create was never delivered or failed, so close only destroys the namespace
-state if `initialized` is true.
+The `initialized` flag records that file-context initialization completed.
+IOCTL dispatch checks it before using the namespace state. The state contains
+only a GUID and requires no lock initialization or destruction.
 
 ### Control files vs. object files
 
 The same device has two kinds of file objects:
 
-| Kind | Opened by | `FsContext2` | Has namespace state |
-|------|-----------|-------------|---------------------|
+| Kind | Opened by | `FsContext2` | Used for namespace selection |
+|------|-----------|-------------|------------------------------|
 | Control file | User-mode `CreateFile` for IOCTLs | NULL | Yes |
 | Object file | Kernel `ebpf_handle_create` for BPF objects | BPF object pointer | No |
 
 The IOCTL dispatch path checks `FsContext2 == NULL` to identify control files.
-Only control files carry namespace state; object files are internal handles
-to maps, programs, and links.
+WDF allocates file-context space for both kinds, but only control files use
+that state for namespace selection. Object files are handles to maps, programs,
+and links; their stored object reference is released on file close.
 
 ### Namespace state storage
 
@@ -256,17 +257,31 @@ context containing an `ebpf_namespace_state_t`:
 ```text
 ebpf_file_context_t
 ├── ebpf_namespace_state_t
-│   ├── lock           (serializes reads and writes)
 │   └── namespace_id   (the GUID currently selected on this file)
 └── initialized
 ```
 
-The spinlock protects against concurrent reads and writes on a shared file
-object (e.g., if user mode calls `DuplicateHandle` and two threads use the
-same underlying `FILE_OBJECT`). For the normal per-thread sync handle pattern,
-the lock is uncontended. Benchmarking shows the spinlock adds approximately
-70–100 ns (~3–5%) to each IOCTL, within measurement noise relative to the
-~2200 ns per-IOCTL round-trip cost.
+Namespace reads and updates use plain GUID copies, without a namespace-state
+lock. The SDK serializes these operations through each thread's synchronous
+handle. Concurrent namespace updates and GUID captures on a shared control
+file, including through duplicated handles, are unsupported.
+
+### BPF object ownership and pin paths
+
+Each kernel map, program, and link embeds a common `ebpf_core_object_t`
+containing its owner `namespace_id`. Creation copies the request's captured
+GUID into this field before publishing the object in the global ID table.
+The owner GUID is immutable: changing the calling thread's selection does not
+retag existing objects. Object IDs remain globally unique; ID enumeration and
+open-by-ID compare the selected GUID against the stored owner. New object
+relationships compare the participating objects' owner GUIDs.
+
+Pin entries use a composite key consisting of the namespace GUID followed by the pin-path
+bytes, while the caller-visible path is unchanged. Lookup, insertion, deletion,
+and enumeration are scoped by that GUID, allowing different objects to use the
+same path in different namespaces. Insertion requires the selected GUID to
+match the object's owner, and each pin holds an object reference, allowing
+pinned objects to survive the creator's exit.
 
 ### Updating a thread's namespace
 
@@ -278,9 +293,8 @@ The sequence for `ebpf_set_thread_namespace(&A)`:
       (opens one if needed — triggers file context creation above)
 3.  SDK sends SET_NAMESPACE IOCTL with GUID A through
       that handle
-4.  Driver validates privileges (SeAccessCheck)
+4.  Driver validates the request and checks caller access (SeAccessCheck)
 5.  Driver updates the file context's namespace_id to A
-      under the spinlock
 6.  IOCTL succeeds
 7.  SDK records A in the thread-local _thread_namespace
 8.  Returns EBPF_SUCCESS
@@ -291,14 +305,16 @@ handler framework, because the protocol handlers receive only a captured GUID
 snapshot (`ebpf_request_context_t`) with no write-back pointer to the file
 state. Only the driver has access to the file context.
 
-If the IOCTL fails at step 4–5, the thread-local selection is **not** updated
-(step 7 is skipped), preserving the previous committed selection. The kernel
-file context also remains unchanged on failure.
+The SDK updates its thread-local GUID only after acknowledged IOCTL success.
+If validation or the access check rejects SET, the kernel file GUID is unchanged.
+If SET fails or its acknowledgement is invalid, the SDK retains its previous
+logical selection and retires the cached handle rather than trusting its binding.
 
 If a cached sync handle is closed and later recreated (e.g., after a verifier-
 cache cleanup), the SDK checks the thread-local GUID. For non-default GUIDs,
-it sends an internal SET on the new handle before using it, so the replacement
-file context matches the thread's logical selection.
+it sends an internal SET on the new handle before namespace-dependent work, so
+the replacement file context matches the thread's logical selection. If binding
+fails, the SDK returns the error without performing that work in `GUID_NULL`.
 
 ### Namespace propagation during IOCTL dispatch
 
@@ -311,7 +327,7 @@ IOCTL arrives
   → driver retrieves WDF file object
   → checks FsContext2 == NULL (control file, not object file)
   → reads file_context->namespace_state.namespace_id
-      under the spinlock (ebpf_namespace_state_capture)
+      using ebpf_namespace_state_capture (a plain GUID copy)
   → copies the GUID into a local ebpf_request_context_t
   → passes that context to ebpf_core_invoke_protocol_handler
 ```
@@ -322,9 +338,10 @@ objects, enumerate IDs, or manage pins use the captured GUID to scope their
 operations. Handlers that operate on existing handles (map data access,
 program test-run, etc.) ignore the GUID.
 
-The capture is a snapshot: if another thread changes the same file's namespace
-concurrently, only that thread's subsequent IOCTLs see the new value. The
-captured value for the current request is immutable.
+The captured GUID is immutable for the current request. A later successful
+namespace change affects subsequent namespace-dependent requests, not the
+captured value. Per-thread isolation comes from the SDK's independent control
+files, not from synchronization of shared-file access.
 
 Asynchronous operations are namespace-neutral — they operate on already-held
 object handles and do not use the captured GUID.
