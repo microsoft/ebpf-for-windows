@@ -611,12 +611,38 @@ TEST_CASE(
     REQUIRE(bpf_map__unpin(map, pin_path) == 0);
 }
 
-TEST_CASE("thread namespace cache retirement restores scope and fails closed", "[namespace][thread_namespace]")
+TEST_CASE("thread namespace verifier cleanup retains bound transport", "[namespace][thread_namespace][device_handle]")
+{
+    namespace_fixture fixture;
+    REQUIRE(ebpf_set_thread_namespace(&namespace_a) == EBPF_SUCCESS);
+    auto handle = get_sync_device_handle();
+    ebpf_clear_thread_local_storage();
+    ioctl_override override;
+    device_io_control_handler = [&](auto handle,
+                                    auto code,
+                                    auto input,
+                                    auto input_size,
+                                    auto output,
+                                    auto output_size,
+                                    auto returned,
+                                    auto overlapped) {
+        if (static_cast<ebpf_operation_header_t*>(input)->id == EBPF_OPERATION_SET_NAMESPACE) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+        return override.original(handle, code, input, input_size, output, output_size, returned, overlapped);
+    };
+    REQUIRE(selected_namespace() == namespace_a);
+    REQUIRE(get_sync_device_handle() == handle);
+    namespace_fd created(create_map());
+}
+
+TEST_CASE("thread namespace transport retirement restores scope and fails closed", "[namespace][thread_namespace]")
 {
     namespace_fixture fixture;
     REQUIRE(ebpf_set_thread_namespace(&namespace_a) == EBPF_SUCCESS);
     namespace_fd held(create_map());
-    ebpf_clear_thread_local_storage();
+    clean_up_sync_device_handle();
     {
         ioctl_override override;
         device_io_control_handler = [&](auto handle,
@@ -698,7 +724,7 @@ TEST_CASE(
     REQUIRE(async != ebpf_handle_invalid);
     for (const GUID& guid : {namespace_a, namespace_b, default_namespace}) {
         REQUIRE(ebpf_set_thread_namespace(&guid) == EBPF_SUCCESS);
-        ebpf_clear_thread_local_storage();
+        clean_up_sync_device_handle();
         REQUIRE(get_async_device_handle() == async);
         REQUIRE(selected_namespace() == guid);
     }

@@ -250,6 +250,7 @@ set_program_under_verification(ebpf_handle_t program);
 
 /**
  * @brief Clear thread-local storage used for storing data needed for program verification.
+ * Device-handle lifetime is managed separately by API and RPC request cleanup.
  */
 void
 ebpf_clear_thread_local_storage() noexcept;

@@ -214,7 +214,7 @@ ebpf_rpc_load_program(
         const_cast<const char**>(logs),
         logs_size);
 
-    ebpf_clear_thread_local_storage();
+    ebpf_service_thread_local_cleanup();
     return result;
 }
 #endif
