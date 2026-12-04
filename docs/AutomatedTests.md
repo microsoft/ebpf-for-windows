@@ -76,3 +76,12 @@ Tests in this category currently include:
 Performance tests check for performance regressions across builds.
 
 This invokes the bpf_performance test suite with a variety of test cases.
+
+The GitHub CI jobs named `stress` run `ebpf_performance.exe`. The performance
+harness keeps one worker on every CPU, including CPU 0. After each completed
+1,024-iteration batch, when more work remains, the CPU-0 worker calls `Sleep(1)`
+at passive IRQL to give runner and housekeeping threads a scheduling opportunity.
+The sleep is excluded from measured execution time, but increases wall-clock
+duration; its actual length depends on Windows timer resolution and scheduling.
+Process affinity, worker IDs, and averaging across all CPUs are unchanged.
+The dedicated kernel-mode and usersim multithreaded stress suites are unchanged.
