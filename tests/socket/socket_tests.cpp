@@ -22,6 +22,7 @@
 #include "native_helper.hpp"
 #include "socket_helper.h"
 #include "socket_tests_common.h"
+#include "socket_tests_process_exit.h"
 #include "watchdog.h"
 
 #include <chrono>
@@ -5448,6 +5449,10 @@ TEST_CASE("multi_attach_concurrency_test2", "[multi_attach_tests][concurrent_tes
 int
 main(int argc, char* argv[])
 {
+    if (auto result = try_run_socket_process_exit_child(argc, argv)) {
+        return *result;
+    }
+
     WSAData data;
 
     _is_main_thread = true;
@@ -5458,7 +5463,12 @@ main(int argc, char* argv[])
         return 1;
     }
 
-    int result = Catch::Session().run(argc, argv);
+    Catch::Session session;
+    using namespace Catch::Clara;
+    auto cli = session.cli() | Opt(socket_process_exit_iterations, "count")["--process-exit-iterations"](
+                                   "Number of times the child process is terminated in the test variation");
+    session.cli(cli);
+    int result = session.run(argc, argv);
 
     WSACleanup();
 
