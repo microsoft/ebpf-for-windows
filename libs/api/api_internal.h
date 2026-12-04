@@ -12,7 +12,7 @@
 
 struct bpf_object;
 
-// Nesting only counts library operations; the kernel always captures its own request context.
+// Retain the selector and reject SET throughout nested library operations; request GUIDs are captured in the kernel.
 class ebpf_api_namespace_guard
 {
   public:

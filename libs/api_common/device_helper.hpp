@@ -36,6 +36,7 @@ initialize_sync_device_handle();
 _Must_inspect_result_ ebpf_result_t
 initialize_async_device_handle();
 
+// Terminal cleanup; active namespace operations and SET transitions retain the selector.
 void
 clean_up_sync_device_handle();
 
@@ -59,10 +60,6 @@ set_thread_namespace(_In_ const GUID* namespace_id) noexcept;
 
 ebpf_result_t
 get_thread_namespace(_Out_ GUID* namespace_id) noexcept;
-
-uint32_t
-get_sync_device_handle_for_request(
-    _In_reads_bytes_opt_(request_size) const void* request, uint32_t request_size, _Out_ ebpf_handle_t* handle);
 
 typedef ebpf_result_t (*async_ioctl_completion_callback_t)(_Inout_opt_ void* completion_context);
 
@@ -133,8 +130,12 @@ invoke_ioctl(request_t& request, reply_t& reply = _empty_reply, _Inout_opt_ OVER
     if (overlapped) {
         handle = get_async_device_handle();
     } else {
-        return_value = get_sync_device_handle_for_request(request_ptr, request_size, &handle);
-        if (return_value != ERROR_SUCCESS) {
+        handle = get_sync_device_handle();
+        if (handle == ebpf_handle_invalid) {
+            return_value = GetLastError();
+            if (return_value == ERROR_SUCCESS) {
+                return_value = ERROR_INVALID_HANDLE;
+            }
             goto Exit;
         }
     }

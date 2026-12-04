@@ -4528,11 +4528,10 @@ _load_native_programs(
     size_t receipt_bytes = 0;
     uint32_t actual_reply_size = 0;
     auto invoke_native = [&]() -> uint32_t {
-        ebpf_handle_t device;
-        uint32_t status = get_sync_device_handle_for_request(
-            request_buffer.data(), static_cast<uint32_t>(request_buffer.size()), &device);
-        if (status != ERROR_SUCCESS) {
-            return status;
+        ebpf_handle_t device = get_sync_device_handle();
+        if (device == ebpf_handle_invalid) {
+            uint32_t status = GetLastError();
+            return status != ERROR_SUCCESS ? status : ERROR_INVALID_HANDLE;
         }
         actual_reply_size = 0;
         return Platform::DeviceIoControl(

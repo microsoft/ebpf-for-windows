@@ -12,6 +12,7 @@
 
 #if defined(EBPF_NAMESPACE_UNIT_TEST)
 #include "api_internal.h"
+#include "api_service.h"
 #include "device_helper.hpp"
 #include "ebpf_core.h"
 #include "ebpf_namespace.h"
@@ -208,6 +209,47 @@ TEST_CASE("thread namespace selection and argument contracts", "[namespace][thre
         REQUIRE(ebpf_set_thread_namespace(&value) == EBPF_SUCCESS);
         REQUIRE(selected_namespace() == value);
     }
+}
+
+TEST_CASE("thread namespace ELF inspection preserves kernel selection", "[namespace][thread_namespace]")
+{
+    namespace_fixture fixture;
+    REQUIRE(ebpf_set_thread_namespace(&namespace_a) == EBPF_SUCCESS);
+    bool fail = GENERATE(false, true);
+    const char* file = fail ? "no_such_program.o" : "test_sample_ebpf.o";
+    const char* error = nullptr;
+    ebpf_api_program_info_t* programs = nullptr;
+    uint32_t result = ebpf_enumerate_programs(file, false, &programs, &error);
+    ebpf_free_programs(programs);
+    ebpf_free_string(error);
+    REQUIRE((result != 0) == fail);
+    REQUIRE(selected_namespace() == namespace_a);
+
+    const char* disassembly = nullptr;
+    result = ebpf_api_elf_disassemble_program(file, nullptr, nullptr, &disassembly, &error);
+    ebpf_free_string(disassembly);
+    ebpf_free_string(error);
+    REQUIRE((result != 0) == fail);
+    REQUIRE(selected_namespace() == namespace_a);
+
+    const char* report = nullptr;
+    result = ebpf_api_elf_verify_program_from_file(
+        "test_sample_ebpf.o",
+        "sample_ext",
+        "test_program_entry",
+        fail ? &EBPF_PROGRAM_TYPE_UNSPECIFIED : nullptr,
+        EBPF_VERIFICATION_VERBOSITY_NORMAL,
+        &report,
+        &error,
+        nullptr);
+    ebpf_free_string(report);
+    ebpf_free_string(error);
+    REQUIRE((result != 0) == fail);
+    REQUIRE(selected_namespace() == namespace_a);
+    namespace_fd map(create_map());
+    auto id = map_id(map.value);
+    REQUIRE(ebpf_set_thread_namespace(&namespace_b) == EBPF_SUCCESS);
+    REQUIRE(bpf_map_get_fd_by_id(id) < 0);
 }
 
 TEST_CASE("thread namespace malformed SET preserves control file selection", "[namespace][thread_namespace]")
@@ -540,53 +582,292 @@ namespace {
 class ioctl_override
 {
   public:
-    ioctl_override() : original(device_io_control_handler) {}
-    ~ioctl_override() { device_io_control_handler = original; }
+    ioctl_override()
+        : original(device_io_control_handler), original_create(create_file_handler),
+          original_close(close_handle_handler)
+    {
+    }
+    ~ioctl_override()
+    {
+        device_io_control_handler = original;
+        create_file_handler = original_create;
+        close_handle_handler = original_close;
+    }
     std::function<decltype(DeviceIoControl)> original;
+    decltype(create_file_handler) original_create;
+    decltype(close_handle_handler) original_close;
 };
 } // namespace
 
-TEST_CASE("thread namespace SET acknowledgement and failed reset retain TLS", "[namespace][thread_namespace]")
+TEST_CASE(
+    "thread namespace SET reuses its control file for changes same GUID and reset", "[namespace][thread_namespace]")
 {
     namespace_fixture fixture;
     REQUIRE(ebpf_set_thread_namespace(&namespace_a) == EBPF_SUCCESS);
-    uint32_t failure = GENERATE(uint32_t{ERROR_ACCESS_DENIED}, uint32_t{ERROR_SUCCESS});
-    for (bool lost_reply : {false, true}) {
-        {
-            ioctl_override override;
-            device_io_control_handler = [&](auto handle,
-                                            auto code,
-                                            auto input,
-                                            auto input_size,
-                                            auto output,
-                                            auto output_size,
-                                            auto returned,
-                                            auto overlapped) {
-                if (static_cast<ebpf_operation_header_t*>(input)->id == EBPF_OPERATION_SET_NAMESPACE) {
-                    if (lost_reply) {
-                        REQUIRE(override.original(
-                            handle, code, input, input_size, output, output_size, returned, overlapped));
-                    }
-                    SetLastError(failure);
-                    return FALSE;
-                }
-                return override.original(handle, code, input, input_size, output, output_size, returned, overlapped);
-            };
-            REQUIRE(
-                ebpf_set_thread_namespace(&default_namespace) ==
-                (failure == ERROR_SUCCESS ? EBPF_FAILED : EBPF_ACCESS_DENIED));
+    const GUID requested = GENERATE(namespace_a, namespace_b, default_namespace);
+    auto previous = get_sync_device_handle();
+    uint32_t opened = 0, closed = 0, set = 0;
+    ioctl_override override;
+    create_file_handler = [&](auto...) {
+        ++opened;
+        SetLastError(ERROR_ACCESS_DENIED);
+        return INVALID_HANDLE_VALUE;
+    };
+    close_handle_handler = [&](HANDLE handle) {
+        ++closed;
+        return override.original_close(handle);
+    };
+    device_io_control_handler = [&](auto handle,
+                                    auto code,
+                                    auto input,
+                                    auto input_size,
+                                    auto output,
+                                    auto output_size,
+                                    auto returned,
+                                    auto overlapped) {
+        auto result = override.original(handle, code, input, input_size, output, output_size, returned, overlapped);
+        if (static_cast<ebpf_operation_header_t*>(input)->id == EBPF_OPERATION_SET_NAMESPACE) {
+            ++set;
+            REQUIRE(result);
+            REQUIRE(get_sync_device_handle() == previous);
+            REQUIRE(selected_namespace() == requested);
         }
-        REQUIRE(selected_namespace() == namespace_a);
-        namespace_fd map(create_map());
-        REQUIRE(ebpf_set_thread_namespace(&default_namespace) == EBPF_SUCCESS);
-        REQUIRE(bpf_map_get_fd_by_id(map_id(map.value)) < 0);
-        REQUIRE(ebpf_set_thread_namespace(&namespace_a) == EBPF_SUCCESS);
+        return result;
+    };
+    REQUIRE(ebpf_set_thread_namespace(&requested) == EBPF_SUCCESS);
+    REQUIRE(opened == 0);
+    REQUIRE(closed == 0);
+    REQUIRE(set == 1);
+    REQUIRE(get_sync_device_handle() == previous);
+    REQUIRE(selected_namespace() == requested);
+}
+
+TEST_CASE("thread namespace rejected SET preserves selection and control file", "[namespace][thread_namespace]")
+{
+    namespace_fixture fixture;
+    REQUIRE(ebpf_set_thread_namespace(&namespace_a) == EBPF_SUCCESS);
+    const GUID requested = GENERATE(namespace_a, namespace_b, default_namespace);
+    uint32_t failure =
+        GENERATE(uint32_t{ERROR_ACCESS_DENIED}, uint32_t{ERROR_INVALID_PARAMETER}, uint32_t{ERROR_SUCCESS});
+    {
+        auto previous = get_sync_device_handle();
+        uint32_t opened = 0, closed = 0;
+        ioctl_override override;
+        create_file_handler = [&](auto... args) {
+            ++opened;
+            return override.original_create(args...);
+        };
+        close_handle_handler = [&](HANDLE handle) {
+            ++closed;
+            return override.original_close(handle);
+        };
+        device_io_control_handler = [&](auto handle,
+                                        auto code,
+                                        auto input,
+                                        auto input_size,
+                                        auto output,
+                                        auto output_size,
+                                        auto returned,
+                                        auto overlapped) {
+            if (static_cast<ebpf_operation_header_t*>(input)->id == EBPF_OPERATION_SET_NAMESPACE) {
+                SetLastError(failure);
+                return FALSE;
+            }
+            return override.original(handle, code, input, input_size, output, output_size, returned, overlapped);
+        };
+        REQUIRE(
+            ebpf_set_thread_namespace(&requested) ==
+            win32_error_code_to_ebpf_result(failure == ERROR_SUCCESS ? ERROR_GEN_FAILURE : failure));
+        REQUIRE(get_sync_device_handle() == previous);
+        REQUIRE(opened == 0);
+        REQUIRE(closed == 0);
     }
+    REQUIRE(selected_namespace() == namespace_a);
+    namespace_fd map(create_map());
+    REQUIRE(ebpf_set_thread_namespace(&default_namespace) == EBPF_SUCCESS);
+    REQUIRE(bpf_map_get_fd_by_id(map_id(map.value)) < 0);
+}
+
+TEST_CASE("thread namespace first failed SET leaves the implicit default", "[namespace][thread_namespace]")
+{
+    namespace_fixture fixture;
+    clean_up_sync_device_handle();
+    uint32_t failure = GENERATE(uint32_t{ERROR_ACCESS_DENIED}, uint32_t{ERROR_INVALID_PARAMETER});
+    {
+        uint32_t opened = 0, closed = 0;
+        ioctl_override override;
+        create_file_handler = [&](auto... args) {
+            ++opened;
+            return override.original_create(args...);
+        };
+        close_handle_handler = [&](HANDLE handle) {
+            ++closed;
+            return override.original_close(handle);
+        };
+        device_io_control_handler = [&](auto handle,
+                                        auto code,
+                                        auto input,
+                                        auto input_size,
+                                        auto output,
+                                        auto output_size,
+                                        auto returned,
+                                        auto overlapped) {
+            if (static_cast<ebpf_operation_header_t*>(input)->id == EBPF_OPERATION_SET_NAMESPACE) {
+                SetLastError(failure);
+                return FALSE;
+            }
+            return override.original(handle, code, input, input_size, output, output_size, returned, overlapped);
+        };
+        REQUIRE(ebpf_set_thread_namespace(&namespace_b) == win32_error_code_to_ebpf_result(failure));
+        REQUIRE(selected_namespace() == default_namespace);
+        REQUIRE(opened == 1);
+        REQUIRE(closed == 0);
+    }
+    REQUIRE(selected_namespace() == default_namespace);
+    namespace_fd map(create_map());
+    auto id = map_id(map.value);
+    REQUIRE(ebpf_set_thread_namespace(&namespace_b) == EBPF_SUCCESS);
+    REQUIRE(bpf_map_get_fd_by_id(id) < 0);
+}
+
+TEST_CASE("thread namespace first control file open failure preserves the default", "[namespace][thread_namespace]")
+{
+    namespace_fixture fixture;
+    clean_up_sync_device_handle();
+    const GUID requested = GENERATE(namespace_a, namespace_b, default_namespace);
+    uint32_t error =
+        GENERATE(uint32_t{ERROR_ACCESS_DENIED}, uint32_t{ERROR_NOT_ENOUGH_MEMORY}, uint32_t{ERROR_SUCCESS});
+    {
+        uint32_t opened = 0, closed = 0;
+        ioctl_override override;
+        create_file_handler = [&](auto...) {
+            ++opened;
+            SetLastError(error);
+            return INVALID_HANDLE_VALUE;
+        };
+        close_handle_handler = [&](HANDLE handle) {
+            ++closed;
+            return override.original_close(handle);
+        };
+        REQUIRE(
+            ebpf_set_thread_namespace(&requested) ==
+            win32_error_code_to_ebpf_result(error == ERROR_SUCCESS ? ERROR_INVALID_HANDLE : error));
+        REQUIRE(opened == 1);
+        REQUIRE(closed == 0);
+    }
+    REQUIRE(selected_namespace() == default_namespace);
 }
 
 TEST_CASE(
-    "thread namespace cached pin query performs no IO even when binding is unavailable",
-    "[namespace][thread_namespace][native]")
+    "thread namespace SET transitions reject reentrancy and retain committed state", "[namespace][thread_namespace]")
+{
+    namespace_fixture fixture;
+    REQUIRE(ebpf_set_thread_namespace(&namespace_a) == EBPF_SUCCESS);
+    auto previous = get_sync_device_handle();
+    bool after = GENERATE(false, true);
+    bool succeed = GENERATE(false, true);
+    bool entered = false;
+    ebpf_result_t nested_set = EBPF_SUCCESS, nested_get = EBPF_FAILED;
+    GUID observed{};
+    ebpf_handle_t observed_handle = ebpf_handle_invalid;
+    auto reenter = [&] {
+        if (!entered) {
+            entered = true;
+            clean_up_sync_device_handle();
+            nested_set = ebpf_set_thread_namespace(&default_namespace);
+            nested_get = ebpf_get_thread_namespace(&observed);
+            observed_handle = get_sync_device_handle();
+        }
+    };
+    ioctl_override override;
+    device_io_control_handler = [&](auto handle,
+                                    auto code,
+                                    auto input,
+                                    auto input_size,
+                                    auto output,
+                                    auto output_size,
+                                    auto returned,
+                                    auto overlapped) {
+        if (static_cast<ebpf_operation_header_t*>(input)->id == EBPF_OPERATION_SET_NAMESPACE) {
+            if (!after) {
+                reenter();
+            }
+            auto result =
+                succeed ? override.original(handle, code, input, input_size, output, output_size, returned, overlapped)
+                        : FALSE;
+            if (after) {
+                reenter();
+            }
+            if (!succeed) {
+                SetLastError(ERROR_ACCESS_DENIED);
+            }
+            return result;
+        }
+        return override.original(handle, code, input, input_size, output, output_size, returned, overlapped);
+    };
+    REQUIRE(ebpf_set_thread_namespace(&namespace_b) == (succeed ? EBPF_SUCCESS : EBPF_ACCESS_DENIED));
+    REQUIRE(entered);
+    REQUIRE(nested_set == EBPF_INVALID_STATE);
+    REQUIRE(nested_get == EBPF_SUCCESS);
+    REQUIRE(observed == (succeed && after ? namespace_b : namespace_a));
+    REQUIRE(observed_handle == previous);
+    REQUIRE(get_sync_device_handle() == previous);
+    REQUIRE(selected_namespace() == (succeed ? namespace_b : namespace_a));
+}
+
+TEST_CASE(
+    "thread namespace lazy initialization does not publish an in-progress selector", "[namespace][thread_namespace]")
+{
+    namespace_fixture fixture;
+    clean_up_sync_device_handle();
+    bool entered = false;
+    uint32_t opened = 0;
+    ebpf_result_t nested_set = EBPF_SUCCESS, nested_get = EBPF_SUCCESS;
+    GUID output = namespace_b;
+    ioctl_override override;
+    create_file_handler = [&](auto... args) {
+        ++opened;
+        if (!entered) {
+            entered = true;
+            nested_set = ebpf_set_thread_namespace(&namespace_a);
+            nested_get = ebpf_get_thread_namespace(&output);
+        }
+        return override.original_create(args...);
+    };
+    REQUIRE(selected_namespace() == default_namespace);
+    REQUIRE(opened == 1);
+    REQUIRE(nested_set == EBPF_INVALID_STATE);
+    REQUIRE(nested_get == EBPF_INVALID_STATE);
+    REQUIRE(output == namespace_b);
+}
+
+TEST_CASE("thread namespace SDK reads its kernel selector without a GUID mirror", "[namespace][thread_namespace]")
+{
+    namespace_fixture fixture;
+    REQUIRE(ebpf_set_thread_namespace(&namespace_a) == EBPF_SUCCESS);
+    ebpf_operation_set_namespace_request_t request{{sizeof(request), EBPF_OPERATION_SET_NAMESPACE}, namespace_b};
+    uint32_t returned = 0;
+    REQUIRE(Platform::DeviceIoControl(
+        get_sync_device_handle(),
+        IOCTL_EBPF_CTL_METHOD_BUFFERED,
+        &request,
+        sizeof(request),
+        nullptr,
+        0,
+        &returned,
+        nullptr));
+    REQUIRE(selected_namespace() == namespace_b);
+    namespace_fd map(create_map());
+    auto id = map_id(map.value);
+    REQUIRE(ebpf_set_thread_namespace(&namespace_a) == EBPF_SUCCESS);
+    REQUIRE(bpf_map_get_fd_by_id(id) < 0);
+    REQUIRE(ebpf_set_thread_namespace(&namespace_b) == EBPF_SUCCESS);
+    namespace_fd reopened(bpf_map_get_fd_by_id(id));
+    REQUIRE(reopened.value > 0);
+}
+
+TEST_CASE(
+    "thread namespace cached pin query performs no IO without a selector", "[namespace][thread_namespace][native]")
 {
     namespace_fixture fixture;
     REQUIRE(ebpf_set_thread_namespace(&namespace_a) == EBPF_SUCCESS);
@@ -637,44 +918,34 @@ TEST_CASE("thread namespace verifier cleanup retains bound transport", "[namespa
     namespace_fd created(create_map());
 }
 
-TEST_CASE("thread namespace transport retirement restores scope and fails closed", "[namespace][thread_namespace]")
+TEST_CASE("thread namespace terminal cleanup starts a fresh default selector", "[namespace][thread_namespace]")
 {
     namespace_fixture fixture;
     REQUIRE(ebpf_set_thread_namespace(&namespace_a) == EBPF_SUCCESS);
     namespace_fd held(create_map());
     clean_up_sync_device_handle();
-    {
-        ioctl_override override;
-        device_io_control_handler = [&](auto handle,
-                                        auto code,
-                                        auto input,
-                                        auto input_size,
-                                        auto output,
-                                        auto output_size,
-                                        auto returned,
-                                        auto overlapped) {
-            if (static_cast<ebpf_operation_header_t*>(input)->id == EBPF_OPERATION_SET_NAMESPACE) {
-                SetLastError(ERROR_ACCESS_DENIED);
-                return FALSE;
-            }
-            return override.original(handle, code, input, input_size, output, output_size, returned, overlapped);
-        };
-        uint32_t key = 0, value = 55;
-        REQUIRE(bpf_map_update_elem(held.value, &key, &value, 0) == 0);
-        REQUIRE(bpf_map_create(BPF_MAP_TYPE_ARRAY, "no_fallback", 4, 4, 1, nullptr) < 0);
-    }
-    REQUIRE(selected_namespace() == namespace_a);
-    namespace_fd restored(create_map());
-    REQUIRE(ebpf_set_thread_namespace(&default_namespace) == EBPF_SUCCESS);
-    REQUIRE(bpf_map_get_fd_by_id(map_id(restored.value)) < 0);
+    REQUIRE(selected_namespace() == default_namespace);
+    uint32_t key = 0, value = 55;
+    REQUIRE(bpf_map_update_elem(held.value, &key, &value, 0) == 0);
+    namespace_fd fresh(create_map());
+    REQUIRE(bpf_map_get_fd_by_id(map_id(held.value)) < 0);
+    REQUIRE(ebpf_set_thread_namespace(&namespace_a) == EBPF_SUCCESS);
+    REQUIRE(bpf_map_get_fd_by_id(map_id(fresh.value)) < 0);
 }
 
-TEST_CASE("thread namespace malformed GET preserves output and explicit SET recovers", "[namespace][thread_namespace]")
+TEST_CASE("thread namespace GET failure preserves output and committed selector", "[namespace][thread_namespace]")
 {
     namespace_fixture fixture;
     REQUIRE(ebpf_set_thread_namespace(&namespace_a) == EBPF_SUCCESS);
+    auto previous = get_sync_device_handle();
+    int failure = GENERATE(0, 1, 2, 3, 4, 5);
     {
+        uint32_t closed = 0;
         ioctl_override override;
+        close_handle_handler = [&](HANDLE handle) {
+            ++closed;
+            return override.original_close(handle);
+        };
         device_io_control_handler = [&](auto handle,
                                         auto code,
                                         auto input,
@@ -684,50 +955,79 @@ TEST_CASE("thread namespace malformed GET preserves output and explicit SET reco
                                         auto returned,
                                         auto overlapped) {
             auto id = static_cast<ebpf_operation_header_t*>(input)->id;
+            if (id == EBPF_OPERATION_GET_NAMESPACE && failure < 2) {
+                SetLastError(failure == 0 ? ERROR_ACCESS_DENIED : ERROR_SUCCESS);
+                return FALSE;
+            }
             auto status = override.original(handle, code, input, input_size, output, output_size, returned, overlapped);
             if (status && id == EBPF_OPERATION_GET_NAMESPACE) {
-                static_cast<ebpf_operation_get_namespace_reply_t*>(output)->namespace_id = namespace_b;
+                auto* reply = static_cast<ebpf_operation_get_namespace_reply_t*>(output);
+                switch (failure) {
+                case 2:
+                    reply->header.id = EBPF_OPERATION_SET_NAMESPACE;
+                    break;
+                case 3:
+                    --reply->header.length;
+                    break;
+                case 4:
+                    --*returned;
+                    break;
+                case 5:
+                    ++*returned;
+                    break;
+                }
             }
             return status;
         };
         GUID output = namespace_b;
         REQUIRE(ebpf_get_thread_namespace(&output) != EBPF_SUCCESS);
         REQUIRE(output == namespace_b);
+        REQUIRE(get_sync_device_handle() == previous);
+        REQUIRE(closed == 0);
     }
-    REQUIRE(bpf_map_create(BPF_MAP_TYPE_ARRAY, "poisoned", 4, 4, 1, nullptr) < 0);
-    REQUIRE(ebpf_set_thread_namespace(&namespace_a) == EBPF_SUCCESS);
     REQUIRE(selected_namespace() == namespace_a);
+    namespace_fd map(create_map());
+    REQUIRE(ebpf_set_thread_namespace(&default_namespace) == EBPF_SUCCESS);
+    REQUIRE(bpf_map_get_fd_by_id(map_id(map.value)) < 0);
 }
 
-TEST_CASE("thread namespace guarded operation retains retired transport", "[namespace][thread_namespace]")
+TEST_CASE("thread namespace guarded cleanup retains the selector after the operation", "[namespace][thread_namespace]")
 {
     namespace_fixture fixture;
     REQUIRE(ebpf_set_thread_namespace(&namespace_a) == EBPF_SUCCESS);
+    auto handle = get_sync_device_handle();
     {
         ebpf_api_namespace_guard guard;
         namespace_fd first(create_map());
-        auto handle = get_sync_device_handle();
         clean_up_sync_device_handle();
+        {
+            ebpf_api_namespace_guard nested;
+            ebpf_service_thread_local_cleanup();
+        }
         REQUIRE(get_sync_device_handle() == handle);
         REQUIRE(ebpf_set_thread_namespace(&namespace_b) == EBPF_INVALID_STATE);
         namespace_fd second(create_map());
         REQUIRE(selected_namespace() == namespace_a);
     }
+    REQUIRE(get_sync_device_handle() == handle);
     REQUIRE(selected_namespace() == namespace_a);
 }
 
 TEST_CASE(
-    "thread namespace SET and sync retirement leave shared async transport unchanged", "[namespace][thread_namespace]")
+    "thread namespace SET and selector cleanup leave shared async transport unchanged", "[namespace][thread_namespace]")
 {
     namespace_fixture fixture;
     auto async = get_async_device_handle();
     REQUIRE(async != ebpf_handle_invalid);
     for (const GUID& guid : {namespace_a, namespace_b, default_namespace}) {
         REQUIRE(ebpf_set_thread_namespace(&guid) == EBPF_SUCCESS);
-        clean_up_sync_device_handle();
+        ebpf_clear_thread_local_storage();
         REQUIRE(get_async_device_handle() == async);
         REQUIRE(selected_namespace() == guid);
     }
+    clean_up_sync_device_handle();
+    REQUIRE(get_async_device_handle() == async);
+    REQUIRE(selected_namespace() == default_namespace);
 }
 
 TEST_CASE("thread namespace insertion receipts survive same-object ABA", "[namespace][thread_namespace]")
@@ -1040,19 +1340,25 @@ TEST_CASE(
     {
         ~revert_scope() { CHECK(RevertToSelf()); }
     };
-    ebpf_result_t same, reset, get;
+    ebpf_result_t same, different, reset, get;
     GUID output = namespace_b;
     {
         revert_scope revert;
         same = ebpf_set_thread_namespace(&namespace_a);
+        different = ebpf_set_thread_namespace(&namespace_b);
         reset = ebpf_set_thread_namespace(&default_namespace);
         get = ebpf_get_thread_namespace(&output);
     }
     REQUIRE(same == EBPF_ACCESS_DENIED);
+    REQUIRE(different == EBPF_ACCESS_DENIED);
     REQUIRE(reset == EBPF_ACCESS_DENIED);
     REQUIRE(get == EBPF_ACCESS_DENIED);
     REQUIRE(output == namespace_b);
     REQUIRE(selected_namespace() == namespace_a);
+    namespace_fd retained(create_map());
+    auto id = map_id(retained.value);
+    REQUIRE(ebpf_set_thread_namespace(&namespace_b) == EBPF_SUCCESS);
+    REQUIRE(bpf_map_get_fd_by_id(id) < 0);
 }
 
 TEST_CASE(
