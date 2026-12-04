@@ -244,15 +244,8 @@ and links; their stored object reference is released on file close.
 
 ### Namespace state storage
 
-Namespace state is tracked at two layers:
-
-**User mode (`ebpfapi.dll`):** Each thread has a thread-local `_thread_namespace`
-GUID variable and a corresponding per-thread synchronous device handle
-(`_sync_device_handle`). The DLL records the logical namespace selection after
-each successful kernel round-trip. New threads start with `GUID_NULL`.
-
-**Kernel mode (`ebpfcore.sys`):** Each control file object has a WDF file
-context containing an `ebpf_namespace_state_t`:
+The selected namespace GUID is stored only in `ebpfcore.sys`. Each control file
+object has a WDF file context containing an `ebpf_namespace_state_t`:
 
 ```text
 ebpf_file_context_t
@@ -261,10 +254,17 @@ ebpf_file_context_t
 └── initialized
 ```
 
+The namespace GUID is stored in the kernel file context associated with the
+calling thread's control handle. Subsequent operations reuse that handle.
+
 Namespace reads and updates use plain GUID copies, without a namespace-state
 lock. The SDK serializes these operations through each thread's synchronous
 handle. Concurrent namespace updates and GUID captures on a shared control
 file, including through duplicated handles, are unsupported.
+
+The control handle remains open across verifier-cache cleanup, ELF inspection,
+and failed SET/GET calls, preserving the kernel's selected namespace. It is
+closed during thread/API cleanup, not when the namespace changes.
 
 ### BPF object ownership and pin paths
 
@@ -296,8 +296,7 @@ The sequence for `ebpf_set_thread_namespace(&A)`:
 4.  Driver validates the request and checks caller access (SeAccessCheck)
 5.  Driver updates the file context's namespace_id to A
 6.  IOCTL succeeds
-7.  SDK records A in the thread-local _thread_namespace
-8.  Returns EBPF_SUCCESS
+7.  Returns EBPF_SUCCESS
 ```
 
 SET_NAMESPACE is handled directly at the driver layer before the protocol
@@ -305,16 +304,8 @@ handler framework, because the protocol handlers receive only a captured GUID
 snapshot (`ebpf_request_context_t`) with no write-back pointer to the file
 state. Only the driver has access to the file context.
 
-The SDK updates its thread-local GUID only after acknowledged IOCTL success.
 If validation or the access check rejects SET, the kernel file GUID is unchanged.
-If SET fails or its acknowledgement is invalid, the SDK retains its previous
-logical selection and retires the cached handle rather than trusting its binding.
-
-If a cached sync handle is closed and later recreated (e.g., after a verifier-
-cache cleanup), the SDK checks the thread-local GUID. For non-default GUIDs,
-it sends an internal SET on the new handle before namespace-dependent work, so
-the replacement file context matches the thread's logical selection. If binding
-fails, the SDK returns the error without performing that work in `GUID_NULL`.
+The SDK retains the existing handle; no user-mode GUID restoration is needed.
 
 ### Namespace propagation during IOCTL dispatch
 
