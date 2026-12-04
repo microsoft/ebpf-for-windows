@@ -5,10 +5,6 @@
 For a new installation, if the registry search detects an existing eBPFCore service `ImagePath`,
 the MSI stops unless `FORCE=1` is supplied.
 
-Forced installation also rejects an existing `HKCU\Software\eBPF` key for either the installing
-user or SYSTEM before installing files or stopping services. SYSTEM's store is checked explicitly
-at `HKEY_USERS\S-1-5-18\Software\eBPF` and checked again by the elevated service-backup action.
-
 With `FORCE=1` and an existing eBPFCore registration, the MSI:
 
 1. Saves the current configuration and running state of eBPFCore, NetEbpfExt, and eBPFSvc.
@@ -19,6 +15,9 @@ With `FORCE=1` and an existing eBPFCore registration, the MSI:
 
 Forced installation assumes all three inbox services already exist with compatible configuration
 and canonical System32 binary paths; it does not validate or rewrite those settings.
+
+Forced installation exits with error if a `HKCU\Software\eBPF` key exisits for either the installing
+user or SYSTEM before installing files.
 
 On final uninstall, the saved original service state, binary hard links, and HKLM store are used
 to restore the machine-wide eBPF stack to its pre-MSI state. HKCU has no backups: failed forced
