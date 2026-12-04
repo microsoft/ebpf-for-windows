@@ -48,14 +48,14 @@ jobs:
 
       - name: Cache EverParse package
         continue-on-error: true
-        uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306
+        uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306  # v5.0.3
         with:
           path: ${{ runner.temp }}\nuget-packages\everparse
           key: ${{ runner.os }}-nuget-everparse-${{ hashFiles('libs/everparse.props') }}
 
       - name: Cache WDK packages
         continue-on-error: true
-        uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306
+        uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306  # v5.0.3
         with:
           path: |
             ${{ runner.temp }}\nuget-packages\microsoft.windows.sdk.cpp
