@@ -441,9 +441,10 @@ typedef struct _ebpf_flow_classify
     uint8_t icmp_code;                /**< Current ICMP or ICMPv6 message code, if valid. */
     uint8_t reserved[2];              /**< Reserved; set to zero. */
 
-    uint64_t data_length; /**< Total logical payload length for this invocation. */
-    uint8_t* data_start;  /**< Start of the directly accessible payload span. */
-    uint8_t* data_end;    /**< End of the directly accessible payload span. */
+    uint64_t data_length;         /**< Total logical payload length for this invocation. */
+    uint64_t maximum_pull_length; /**< Largest prefix not rejected with -E2BIG. */
+    uint8_t* data_start;          /**< Start of the directly accessible payload span. */
+    uint8_t* data_end;            /**< End of the directly accessible payload span. */
 } ebpf_flow_classify_t;
 ```
 
@@ -454,7 +455,7 @@ Field validity is:
 | Flow metadata and `track_flags` | Valid according to `metadata.metadata_flags` | Same captured values |
 | `direction` | `INBOUND` or `OUTBOUND` | `UNSPECIFIED` |
 | Current ICMP metadata | Valid only when its classify flag is set | Zero |
-| Payload | `0 <= data_end - data_start <= data_length` | Lengths are zero and pointers are `NULL` |
+| Payload | `0 <= data_end - data_start <= maximum_pull_length <= data_length` | Zero lengths; `NULL` pointers |
 
 Flow establishment uses the existing `sock_ops` invocation. Flow-classify programs receive payload-indication and
 flow-cleanup events. A flow-cleanup event occurs exactly once per membership after its in-flight calls drain.
@@ -472,8 +473,10 @@ The identity metadata supports logon-session and administrator-based policy. Ric
 ### Payload access
 
 For each payload event, `data_start..data_end` exposes the first contiguous payload span without a helper call, and
-`data_length` reports the total logical payload length. The exposed span is valid only for the current invocation. A
-classifier calls `ebpf_flow_classify_pull_data()` only when it needs a longer prefix than the exposed span:
+`data_length` reports the total logical payload length. `maximum_pull_length` reports the largest prefix that is not
+rejected solely by the configured linearization limit; other resource failures remain possible. The exposed span is
+valid only for the current invocation. A classifier calls `ebpf_flow_classify_pull_data()` only when it needs a longer
+prefix than the exposed span:
 
 ```c
 /**
@@ -486,7 +489,7 @@ classifier calls `ebpf_flow_classify_pull_data()` only when it needs a longer pr
  * @param[in] length Number of bytes to make directly accessible, or 0 to request the whole payload.
  *
  * @retval 0 The requested payload prefix is directly accessible.
- * @retval -E2BIG The requested prefix exceeds the configured linearization limit.
+ * @retval -E2BIG The requested prefix exceeds maximum_pull_length.
  * @retval <0 The request is invalid or the payload could not be made directly accessible.
  */
 long
@@ -496,7 +499,8 @@ ebpf_flow_classify_pull_data(ebpf_flow_classify_t* context, uint64_t length);
 - `length` requests that many bytes from the start of the current logical payload.
 - `length == 0` requests the whole payload.
 - a length larger than `data_length` fails;
-- a request larger than the configured linearization limit fails with `-E2BIG`;
+- a request larger than `maximum_pull_length` fails with `-E2BIG`;
+- a request within `maximum_pull_length` can still fail for another resource reason;
 - copying or linearization occurs only when needed;
 - success preserves the payload contents and exposes at least the requested prefix, including the prior span, but can
   relocate storage and invalidate prior payload-derived pointers; and
@@ -839,7 +843,8 @@ deletes it.
 - atomic activation, per-call failure, and detach races before the first payload;
 - verifier acceptance of the context and actions and rejection of metadata or direct-payload writes;
 - verifier invalidation of payload pointers after `ebpf_flow_classify_pull_data()`;
-- invalid-action handling, 64-bit payload lengths, action aggregation, and cleanup races.
+- accessible-span and maximum-pull-length bounds, invalid-action handling, 64-bit payload lengths, action aggregation,
+  and cleanup races.
 
 ### VM / live network stack
 
