@@ -9,12 +9,15 @@
 #include "ebpf_hash_table.h"
 #include "ebpf_maps.h"
 #include "ebpf_native.h"
+#include "ebpf_native_structs.h"
 #include "ebpf_object.h"
 #include "ebpf_program.h"
 #include "ebpf_protocol.h"
 #include "ebpf_tracelog.h"
 
+#ifndef _KERNEL_MODE
 #include <intrin.h>
+#endif
 
 #define EBPF_MAX_PIN_PATH_LENGTH 256
 #define EBPF_SHA256_HASH_LENGTH 32
@@ -377,9 +380,10 @@ _ebpf_validate_native_program_entry_array(
 static bool
 _ebpf_validate_native_map_entry(_In_ const map_entry_t* native_map_entry)
 {
+    map_entry_t normalized_map_entry = {0};
+
     return (
-        (native_map_entry != NULL) && ebpf_validate_object_header_native_map_entry(&native_map_entry->header) &&
-        (native_map_entry->name != NULL));
+        ebpf_native_map_entry_to_current(&normalized_map_entry, native_map_entry) && normalized_map_entry.name != NULL);
 }
 
 static bool
@@ -445,6 +449,7 @@ _ebpf_validate_native_global_variable_section_info(
     return (
         (native_global_variable_section_info != NULL) &&
         ebpf_validate_object_header_native_global_variable_section_info(&native_global_variable_section_info->header) &&
+        (native_global_variable_section_info->name != NULL) &&
         (native_global_variable_section_info->initial_data != NULL));
 }
 
@@ -1018,8 +1023,10 @@ _ebpf_native_provider_attach_client_callback(
         }
     }
     // Delete the entry from the authorized module table if it exists.
-    (void)ebpf_hash_table_delete(
-        _ebpf_native_authorized_module_table, NULL, (const uint8_t*)&client_context->client_module_id);
+    // Note: key on the client_module_id parameter - client_context->client_module_id
+    // is not assigned until later in this function, so using it here would delete
+    // GUID_NULL and permanently leak the entry.
+    (void)ebpf_hash_table_delete(_ebpf_native_authorized_module_table, NULL, (const uint8_t*)client_module_id);
 
     ebpf_lock_unlock(&_ebpf_native_authorized_module_table_lock, state);
     if (result != EBPF_SUCCESS) {
@@ -1262,8 +1269,11 @@ _ebpf_native_initialize_maps(
 
     for (uint32_t i = 0; i < map_count; i++) {
         // Copy the map_entry_t from native module to ebpf_native_map_t.
-        map_entry_t* map_entry = (map_entry_t*)ARRAY_ELEMENT_INDEX(maps, i, map_entry_size);
-        memcpy(&native_maps[i].entry, map_entry, min(map_entry_size, sizeof(native_maps[i].entry)));
+        const void* map_entry = ARRAY_ELEMENT_INDEX(maps, i, map_entry_size);
+        if (!ebpf_native_map_entry_to_current(&native_maps[i].entry, map_entry)) {
+            result = EBPF_INVALID_ARGUMENT;
+            goto Done;
+        }
         map_entry_t* entry = &native_maps[i].entry;
 
         if (entry->definition.pinning != LIBBPF_PIN_NONE && entry->definition.pinning != LIBBPF_PIN_BY_NAME) {
@@ -1320,14 +1330,14 @@ _ebpf_native_initialize_maps(
 
     // Populate inner map fd.
     for (uint32_t i = 0; i < map_count; i++) {
-        ebpf_map_definition_in_file_t* definition = &(native_maps[i].entry.definition);
+        ebpf_native_map_definition_t* definition = &(native_maps[i].entry.definition);
         int32_t inner_map_original_id = -1;
         if (_ebpf_native_is_map_in_map(&native_maps[i])) {
             if (definition->inner_map_idx != 0) {
                 inner_map_original_id = definition->inner_map_idx + ORIGINAL_ID_OFFSET;
             } else if (definition->inner_id != 0) {
                 for (uint32_t j = 0; j < map_count; j++) {
-                    ebpf_map_definition_in_file_t* inner_definition = &(native_maps[j].entry.definition);
+                    ebpf_native_map_definition_t* inner_definition = &(native_maps[j].entry.definition);
                     if (inner_definition->id == definition->inner_id && i != j) {
                         inner_map_original_id = j + ORIGINAL_ID_OFFSET;
                         break;
@@ -1362,7 +1372,8 @@ _ebpf_native_validate_map(_In_ const ebpf_native_map_t* map, ebpf_handle_t origi
     }
 
     if (info.type != map->entry.definition.type || info.key_size != map->entry.definition.key_size ||
-        info.value_size != map->entry.definition.value_size || info.max_entries != map->entry.definition.max_entries) {
+        info.value_size != map->entry.definition.value_size || info.max_entries != map->entry.definition.max_entries ||
+        info.map_flags != map->entry.map_flags) {
         result = EBPF_INVALID_ARGUMENT;
         goto Exit;
     }
@@ -1500,7 +1511,7 @@ _ebpf_native_set_initial_map_values(_Inout_ ebpf_native_module_instance_t* insta
             if (_ebpf_native_is_map_in_map(native_map_to_update)) {
                 ebpf_native_map_t* native_map_to_insert =
                     _ebpf_native_find_map_by_name(instance, map_initial_values[i].values[j]);
-                if (native_map_to_update == NULL) {
+                if (native_map_to_insert == NULL) {
                     result = EBPF_INVALID_ARGUMENT;
                     break;
                 }
@@ -1579,11 +1590,14 @@ _ebpf_native_initialize_global_variables(
         memcpy(
             &local_global_section_info,
             global_variable_section_info,
-            min(global_variable_section_info_size, sizeof(local_global_section_info)));
+            min(global_variable_section_info->header.size, sizeof(local_global_section_info)));
         global_variable_section_info = NULL;
 
         const ebpf_native_map_t* native_map = _ebpf_native_find_map_by_name(instance, local_global_section_info.name);
-        if (native_map == NULL) {
+        if (native_map == NULL || native_map->entry.definition.type != BPF_MAP_TYPE_ARRAY ||
+            native_map->entry.definition.key_size != sizeof(uint32_t) ||
+            native_map->entry.definition.max_entries != 1 || native_map->entry.definition.pinning != LIBBPF_PIN_NONE ||
+            local_global_section_info.size != native_map->entry.definition.value_size) {
             result = EBPF_INVALID_ARGUMENT;
             break;
         }
@@ -1678,6 +1692,7 @@ _ebpf_native_create_maps(_Inout_ ebpf_native_module_instance_t* instance, _In_op
         map_definition.key_size = native_map->entry.definition.key_size;
         map_definition.value_size = native_map->entry.definition.value_size;
         map_definition.max_entries = native_map->entry.definition.max_entries;
+        map_definition.map_flags = native_map->entry.map_flags;
 
         result = ebpf_core_create_map(&map_name, &map_definition, inner_map_handle, &native_map->handle);
         if (result != EBPF_SUCCESS) {
@@ -2865,6 +2880,17 @@ ebpf_native_authorize_module(_In_ const GUID* module_id, _In_ const uint8_t* mod
     EBPF_RETURN_RESULT(result);
 }
 
+bool
+ebpf_native_authorization_entry_exists(_In_ const GUID* module_id)
+{
+    uint8_t* value = NULL;
+    ebpf_lock_state_t state = ebpf_lock_lock(&_ebpf_native_authorized_module_table_lock);
+    bool exists =
+        ebpf_hash_table_find(_ebpf_native_authorized_module_table, (const uint8_t*)module_id, &value) == EBPF_SUCCESS;
+    ebpf_lock_unlock(&_ebpf_native_authorized_module_table_lock, state);
+    return exists;
+}
+
 /**
  * @brief Callback function for the authorized module cleanup work item.
  * Authorized modules that have not been used for more than EBPF_NATIVE_AUTHORIZE_MODULE_ENTRY_TIMEOUT_NANOSECONDS
@@ -2926,6 +2952,11 @@ _ebpf_native_authorized_module_cleanup_work_item_callback(_Inout_opt_ void* cont
             _ebpf_native_authorized_module_cleanup_work_item,
             EBPF_NATIVE_AUTHORIZE_MODULE_ENTRY_TIMEOUT_NANOSECONDS / 1000);
         _ebpf_native_authorized_module_cleanup_work_item_scheduled = true;
+    } else {
+        // Nothing left to expire: clear the flag so the next authorize re-arms
+        // the one-shot timer. Without this, entries added after the table first
+        // drains are never cleaned up for the rest of the boot.
+        _ebpf_native_authorized_module_cleanup_work_item_scheduled = false;
     }
 
     ebpf_lock_unlock(&_ebpf_native_authorized_module_table_lock, state);

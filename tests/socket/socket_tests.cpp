@@ -25,6 +25,7 @@
 #include "watchdog.h"
 
 #include <chrono>
+#include <functional>
 #include <future>
 #include <ifdef.h>
 #include <iostream>
@@ -36,6 +37,13 @@
 #include <variant>
 using namespace std::chrono_literals;
 #include <mstcpip.h>
+// iphlpapi.h and winternl.h are needed to resolve dependencies of fwpsu.h.
+#include <iphlpapi.h>
+#include <winternl.h>
+// Needed for calling BFE APIs.
+#include <fwpmu.h>
+#include <fwpsu.h>
+#include <sddl.h>
 
 CATCH_REGISTER_LISTENER(_watchdog)
 
@@ -871,48 +879,153 @@ using udp_v6_params =
 #define ALL_CONNECTION_TEST_PARAMS tcp_v4_params, tcp_v6_params, udp_v4_params, udp_v6_params
 
 // ---------------------------------------------------------------------------
-// Hook descriptor helpers for multi-program bind test scenarios.
+// Shared helpers for sock_addr multi-attach test scenarios.
 //
-// These reduce boilerplate in multi-program test cases without hiding the
-// important parts (expected verdicts, expected results). Each test case still
-// explicitly declares its connection_test_case -- these helpers just produce
-// the repetitive hook-specific pieces.
+// The bind and listen hooks share the same multi-attach verdict accumulation, so
+// their multi-attach tests run the same scenarios. A hook descriptor holds the
+// hook-specific pieces (program, verdict map, WFP layer, and how a denial is
+// observed), and a scenario holds the hook-independent pieces (program count,
+// per-program verdicts, attach/detach steps, and the expected outcome). Each test
+// case pairs one hook with one scenario.
 // ---------------------------------------------------------------------------
 
 /**
- * @brief Create a module_spec for the sock_addr-aligned bind hook.
+ * @brief Per-address-family pieces of a sock_addr hook under multi-attach test.
+ */
+struct sock_addr_multi_attach_hook_family
+{
+    std::string_view program_name{}; ///< Program name in the hook's object file.
+    bpf_attach_type attach_type{};   ///< Attach type for the program.
+    const GUID* wfp_layer{nullptr};  ///< WFP layer used for WFP block filters.
+};
+
+/**
+ * @brief Hook-specific pieces of the shared sock_addr multi-attach tests.
+ */
+struct sock_addr_multi_attach_hook
+{
+    std::string_view object_file{}; ///< Object file loaded once per attached program.
+    sock_addr_multi_attach_hook_family ipv4{};
+    sock_addr_multi_attach_hook_family ipv6{};
+    /// Sets the hook's verdict policy.
+    std::function<void(program_policy_spec& policy, uint32_t verdict)> set_verdict{};
+    /// Adds hook-specific denial expectations.
+    std::function<void(connection_test_params& test)> expect_denied{};
+
+    const sock_addr_multi_attach_hook_family&
+    family(ADDRESS_FAMILY address_family) const
+    {
+        return (address_family == AF_INET) ? ipv4 : ipv6;
+    }
+};
+
+/**
+ * @brief One step of a multi-attach scenario, applied in order to the same attached programs.
+ *
+ * verdicts has one entry per program, indexed by the program's original module index (including after
+ * a detach), so a detached program keeps its slot as std::nullopt.
+ */
+struct sock_addr_multi_attach_step
+{
+    std::string_view description{};
+    bool allowed{false};                   ///< Whether the operation is expected to be allowed.
+    std::vector<attachment_step> before{}; ///< Attachment changes applied before the step.
+    /// Verdict per program; nullopt leaves the program's map unchanged.
+    std::vector<std::optional<uint32_t>> verdicts{};
+};
+
+/**
+ * @brief A hook-independent multi-attach scenario.
+ */
+struct sock_addr_multi_attach_scenario
+{
+    size_t program_count{0};
+    bool wfp_block{false}; ///< Add a WFP block filter for the test port at the hook's WFP layer.
+    std::vector<sock_addr_multi_attach_step> steps{};
+};
+
+/**
+ * @brief Create a module_spec for one program attached to a sock_addr hook.
  *
  * Each call produces an independent module that, when loaded by the framework,
- * creates a uniquely-named .sys copy with its own bind_verdict_map.
+ * creates a uniquely-named .sys copy with its own maps.
  */
 static module_spec
-sock_addr_bind_module(ADDRESS_FAMILY family)
+sock_addr_multi_attach_module(
+    const sock_addr_multi_attach_hook& hook,
+    ADDRESS_FAMILY family,
+    attach_method_t attach_method = attach_method_t::ebpf_program_attach,
+    std::optional<uint32_t> compartment_id = std::nullopt)
 {
+    const sock_addr_multi_attach_hook_family& hook_family = hook.family(family);
     return {
-        .object_file = "cgroup_sock_addr_bind",
+        .object_file = hook.object_file,
         .programs{
-            {.program_name = (family == AF_INET) ? "authorize_bind4" : "authorize_bind6",
-             .attach_type = (family == AF_INET) ? BPF_CGROUP_INET4_BIND : BPF_CGROUP_INET6_BIND}},
+            {.program_name = hook_family.program_name,
+             .attach_type = hook_family.attach_type,
+             .attach_method = attach_method,
+             .compartment_id = compartment_id}},
     };
 }
 
 /**
- * @brief Create a program_policy_spec that sets a bind verdict for a specific module.
+ * @brief Run a multi-attach scenario against a sock_addr hook.
+ *
+ * Loads and attaches scenario.program_count independent copies of the hook's program,
+ * optionally adds a WFP block filter, and runs each scenario step as a connection test step.
+ *
+ * @tparam TestType TEMPLATE_TEST_CASE type tuple of (address_family, protocol).
  */
-static program_policy_spec
-sock_addr_bind_verdict(size_t module_index, ebpf_sock_addr_verdict_t verdict)
+template <typename TestType>
+static void
+run_sock_addr_multi_attach_scenario(
+    const sock_addr_multi_attach_hook& hook, const sock_addr_multi_attach_scenario& scenario)
 {
-    return {.target = {.module_index = module_index}, .sock_addr_bind_verdict = verdict};
+    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
+    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
+
+    connection_test_case test_case{.address_family = family, .protocol = protocol};
+    for (size_t i = 0; i < scenario.program_count; i++) {
+        test_case.modules.emplace_back(sock_addr_multi_attach_module(hook, family));
+    }
+    if (scenario.wfp_block) {
+        test_case.wfp_filters.push_back({
+            .layer = *hook.family(family).wfp_layer,
+            .local_port = static_cast<uint16_t>(SOCKET_TEST_PORT),
+        });
+    }
+
+    for (const auto& step : scenario.steps) {
+        REQUIRE(step.verdicts.size() == scenario.program_count);
+        connection_test_params test{.description = step.description, .before = step.before};
+        test.expected_result = step.allowed ? connection_test_result::allow : connection_test_result::block;
+        if (!step.allowed) {
+            hook.expect_denied(test);
+        }
+        for (size_t i = 0; i < step.verdicts.size(); i++) {
+            if (step.verdicts[i].has_value()) {
+                program_policy_spec policy{.target = {.module_index = i}};
+                hook.set_verdict(policy, *step.verdicts[i]);
+                test.program_policies.push_back(policy);
+            }
+        }
+        test_case.tests.push_back(std::move(test));
+    }
+
+    execute_connection_test(test_case);
 }
 
-/**
- * @brief Return the WFP layer GUID for bind (ALE_RESOURCE_ASSIGNMENT) given address family.
- */
-static GUID
-sock_addr_bind_wfp_layer(ADDRESS_FAMILY family)
-{
-    return (family == AF_INET) ? FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V4 : FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V6;
-}
+// Hook descriptor for the sock_addr-aligned bind hook (cgroup/bind4 / cgroup/bind6).
+static const sock_addr_multi_attach_hook _sock_addr_bind_multi_attach_hook = {
+    .object_file = "cgroup_sock_addr_bind",
+    .ipv4 = {"authorize_bind4", BPF_CGROUP_INET4_BIND, &FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V4},
+    .ipv6 = {"authorize_bind6", BPF_CGROUP_INET6_BIND, &FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V6},
+    .set_verdict =
+        [](program_policy_spec& policy, uint32_t verdict) {
+            policy.sock_addr_bind_verdict = static_cast<ebpf_sock_addr_verdict_t>(verdict);
+        },
+    .expect_denied = [](connection_test_params& test) { test.expected_server_bind_error = WSAEACCES; },
+};
 
 TEST_CASE("connection_test_attach_all", "[attach]")
 {
@@ -1531,9 +1644,7 @@ bind_helper_functions_validation_test(ADDRESS_FAMILY address_family)
     // returns -1.
     SAFE_REQUIRE(results.set_redirect_context == -1);
 
-    // bpf_get_socket_cookie returns 0 at the bind layer — the WFP transport endpoint is
-    // not yet allocated at ALE_RESOURCE_ASSIGNMENT.
-    SAFE_REQUIRE(results.socket_cookie == 0);
+    SAFE_REQUIRE(results.socket_cookie > 0);
 
     closesocket(sock);
     printf(
@@ -1558,442 +1669,312 @@ TEST_CASE("bind_helper_functions_validation_tcp_v6", "[bind_tests][helper_valida
 // instances of cgroup_sock_addr_bind, each with its own bind_verdict_map.
 // ===========================================================================
 
-// Two programs both return PROCEED_SOFT -> accumulated verdict is PROCEED_SOFT -> bind allowed.
+// Two programs both return PROCEED_SOFT -> accumulated verdict is PROCEED_SOFT -> allowed.
+static const sock_addr_multi_attach_scenario _sock_addr_multi_attach_all_soft = {
+    .program_count = 2,
+    .steps{{
+        .description = "Two soft permits allow the operation",
+        .allowed = true,
+        .verdicts{BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT},
+    }},
+};
+
 TEMPLATE_TEST_CASE("sock_addr_bind_multi_all_soft", "[bind_tests][multi_attach]", ALL_CONNECTION_TEST_PARAMS)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_bind_multi_all_soft",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{sock_addr_bind_module(family), sock_addr_bind_module(family)},
-        .tests{{
-            .description = "Two soft permits allow bind",
-            .expected_result = connection_test_result::allow,
-            .program_policies{
-                sock_addr_bind_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                sock_addr_bind_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-            },
-        }},
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(_sock_addr_bind_multi_attach_hook, _sock_addr_multi_attach_all_soft);
 }
 
-// First program PROCEED_SOFT, second program REJECT -> accumulated verdict is REJECT -> bind denied.
+// First program PROCEED_SOFT, second program REJECT -> accumulated verdict is REJECT -> denied.
+static const sock_addr_multi_attach_scenario _sock_addr_multi_attach_second_rejects = {
+    .program_count = 2,
+    .steps{{
+        .description = "Second program rejects after first soft permit",
+        .allowed = false,
+        .verdicts{BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT, BPF_SOCK_ADDR_VERDICT_REJECT},
+    }},
+};
+
 TEMPLATE_TEST_CASE("sock_addr_bind_multi_second_rejects", "[bind_tests][multi_attach]", ALL_CONNECTION_TEST_PARAMS)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_bind_multi_second_rejects",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{sock_addr_bind_module(family), sock_addr_bind_module(family)},
-        .tests{{
-            .description = "Second program rejects after first soft permit",
-            .expected_server_bind_error = WSAEACCES,
-            .program_policies{
-                sock_addr_bind_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                sock_addr_bind_verdict(1, BPF_SOCK_ADDR_VERDICT_REJECT),
-            },
-        }},
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_bind_multi_attach_hook, _sock_addr_multi_attach_second_rejects);
 }
 
-// First program REJECT -> short-circuit, second program never contributes -> bind denied.
+// First program REJECT -> short-circuit, second program never contributes -> denied.
 // Verifies that a leading REJECT terminates the accumulation loop.
+static const sock_addr_multi_attach_scenario _sock_addr_multi_attach_first_rejects = {
+    .program_count = 2,
+    .steps{{
+        .description = "First program rejects, short-circuits accumulation",
+        .allowed = false,
+        .verdicts{BPF_SOCK_ADDR_VERDICT_REJECT, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT},
+    }},
+};
+
 TEMPLATE_TEST_CASE("sock_addr_bind_multi_first_rejects", "[bind_tests][multi_attach]", ALL_CONNECTION_TEST_PARAMS)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_bind_multi_first_rejects",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{sock_addr_bind_module(family), sock_addr_bind_module(family)},
-        .tests{{
-            .description = "First program rejects, short-circuits accumulation",
-            .expected_server_bind_error = WSAEACCES,
-            .program_policies{
-                sock_addr_bind_verdict(0, BPF_SOCK_ADDR_VERDICT_REJECT),
-                sock_addr_bind_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-            },
-        }},
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_bind_multi_attach_hook, _sock_addr_multi_attach_first_rejects);
 }
 
-// Mix of PROCEED_SOFT + PROCEED_HARD -> accumulated verdict is PROCEED_HARD (higher priority) -> bind allowed.
+// Mix of PROCEED_SOFT + PROCEED_HARD -> accumulated verdict is PROCEED_HARD (higher priority) -> allowed.
+static const sock_addr_multi_attach_scenario _sock_addr_multi_attach_soft_hard_mix = {
+    .program_count = 2,
+    .steps{{
+        .description = "Soft and hard permits allow the operation",
+        .allowed = true,
+        .verdicts{BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT, BPF_SOCK_ADDR_VERDICT_PROCEED_HARD},
+    }},
+};
+
 TEMPLATE_TEST_CASE("sock_addr_bind_multi_soft_hard_mix", "[bind_tests][multi_attach]", ALL_CONNECTION_TEST_PARAMS)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_bind_multi_soft_hard_mix",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{sock_addr_bind_module(family), sock_addr_bind_module(family)},
-        .tests{{
-            .description = "Soft + hard mix yields hard permit",
-            .expected_result = connection_test_result::allow,
-            .program_policies{
-                sock_addr_bind_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                sock_addr_bind_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_HARD),
-            },
-        }},
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_bind_multi_attach_hook, _sock_addr_multi_attach_soft_hard_mix);
 }
 
-// Multi-program with WFP block: both programs return PROCEED_SOFT -> WFP block overrides -> bind denied.
+// Multi-program with WFP block: both programs return PROCEED_SOFT -> WFP block overrides -> denied.
+static const sock_addr_multi_attach_scenario _sock_addr_multi_attach_soft_blocked_by_wfp = {
+    .program_count = 2,
+    .wfp_block = true,
+    .steps{{
+        .description = "Two soft permits cannot override WFP block",
+        .allowed = false,
+        .verdicts{BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT},
+    }},
+};
+
 TEMPLATE_TEST_CASE("sock_addr_bind_multi_soft_blocked_by_wfp", "[bind_tests][multi_attach]", ALL_CONNECTION_TEST_PARAMS)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_bind_multi_soft_blocked_by_wfp",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{sock_addr_bind_module(family), sock_addr_bind_module(family)},
-        .wfp_filters{{
-            .layer = sock_addr_bind_wfp_layer(family),
-            .local_port = static_cast<uint16_t>(SOCKET_TEST_PORT),
-        }},
-        .tests{{
-            .description = "Two soft permits cannot override WFP block",
-            .expected_server_bind_error = WSAEACCES,
-            .program_policies{
-                sock_addr_bind_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                sock_addr_bind_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-            },
-        }},
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_bind_multi_attach_hook, _sock_addr_multi_attach_soft_blocked_by_wfp);
 }
 
-// Multi-program with WFP block: one PROCEED_HARD -> hard permit overrides WFP -> bind allowed.
+// Multi-program with WFP block: one PROCEED_HARD -> hard permit overrides WFP -> allowed.
+static const sock_addr_multi_attach_scenario _sock_addr_multi_attach_hard_overrides_wfp = {
+    .program_count = 2,
+    .wfp_block = true,
+    .steps{{
+        .description = "Hard permit from second program overrides WFP block",
+        .allowed = true,
+        .verdicts{BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT, BPF_SOCK_ADDR_VERDICT_PROCEED_HARD},
+    }},
+};
+
 TEMPLATE_TEST_CASE("sock_addr_bind_multi_hard_overrides_wfp", "[bind_tests][multi_attach]", ALL_CONNECTION_TEST_PARAMS)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_bind_multi_hard_overrides_wfp",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{sock_addr_bind_module(family), sock_addr_bind_module(family)},
-        .wfp_filters{{
-            .layer = sock_addr_bind_wfp_layer(family),
-            .local_port = static_cast<uint16_t>(SOCKET_TEST_PORT),
-        }},
-        .tests{{
-            .description = "Hard permit from one program overrides WFP block",
-            .expected_result = connection_test_result::allow,
-            .program_policies{
-                sock_addr_bind_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                sock_addr_bind_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_HARD),
-            },
-        }},
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_bind_multi_attach_hook, _sock_addr_multi_attach_hard_overrides_wfp);
 }
 
 // Detach middle program: start with 3 programs (PROCEED_SOFT, REJECT, PROCEED_SOFT). The middle program's REJECT
-// should deny bind. After detaching the middle program, only the two PROCEED_SOFT programs remain and bind
-// should succeed.
+// should deny the operation. After detaching the middle program, only the two PROCEED_SOFT programs remain and the
+// operation should succeed.
+static const sock_addr_multi_attach_scenario _sock_addr_multi_attach_detach_middle = {
+    .program_count = 3,
+    .steps{
+        {
+            .description = "With middle program rejecting, the operation is denied",
+            .allowed = false,
+            .verdicts{
+                BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT, BPF_SOCK_ADDR_VERDICT_REJECT, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT},
+        },
+        {
+            .description = "After detaching middle program, the operation is allowed",
+            .allowed = true,
+            .before{{.action = attachment_action::do_detach, .target = {.module_index = 1}}},
+            .verdicts{BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT, std::nullopt, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT},
+        },
+    },
+};
+
 TEMPLATE_TEST_CASE("sock_addr_bind_multi_detach_middle", "[bind_tests][multi_attach]", ALL_CONNECTION_TEST_PARAMS)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_bind_multi_detach_middle",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{
-            sock_addr_bind_module(family),
-            sock_addr_bind_module(family),
-            sock_addr_bind_module(family),
-        },
-        .tests{
-            {
-                .description = "With middle program rejecting, bind is denied",
-                .expected_server_bind_error = WSAEACCES,
-                .program_policies{
-                    sock_addr_bind_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                    sock_addr_bind_verdict(1, BPF_SOCK_ADDR_VERDICT_REJECT),
-                    sock_addr_bind_verdict(2, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                },
-            },
-            {
-                .description = "After detaching middle program, bind succeeds",
-                .expected_result = connection_test_result::allow,
-                .before{{.action = attachment_action::do_detach, .target = {.module_index = 1}}},
-                .program_policies{
-                    sock_addr_bind_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                    sock_addr_bind_verdict(2, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                },
-            },
-        },
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_bind_multi_attach_hook, _sock_addr_multi_attach_detach_middle);
 }
 
 // Detach and reattach: start with 2 programs (both PROCEED_SOFT -> allow). Detach program 1, change its
-// verdict to REJECT, reattach. Bind should now be denied.
+// verdict to REJECT, reattach. The operation should now be denied.
+static const sock_addr_multi_attach_scenario _sock_addr_multi_attach_detach_reattach = {
+    .program_count = 2,
+    .steps{
+        {
+            .description = "Both programs soft permit, the operation is allowed",
+            .allowed = true,
+            .verdicts{BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT},
+        },
+        {
+            .description = "After detach and reattach with reject, the operation is denied",
+            .allowed = false,
+            .before{
+                {.action = attachment_action::do_detach, .target = {.module_index = 1}},
+                {.action = attachment_action::do_attach, .target = {.module_index = 1}},
+            },
+            .verdicts{BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT, BPF_SOCK_ADDR_VERDICT_REJECT},
+        },
+    },
+};
+
 TEMPLATE_TEST_CASE("sock_addr_bind_multi_detach_reattach", "[bind_tests][multi_attach]", ALL_CONNECTION_TEST_PARAMS)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_bind_multi_detach_reattach",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{sock_addr_bind_module(family), sock_addr_bind_module(family)},
-        .tests{
-            {
-                .description = "Both programs soft permit, bind allowed",
-                .expected_result = connection_test_result::allow,
-                .program_policies{
-                    sock_addr_bind_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                    sock_addr_bind_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                },
-            },
-            {
-                .description = "After detach+reattach with reject, bind denied",
-                .expected_server_bind_error = WSAEACCES,
-                .before{
-                    {.action = attachment_action::do_detach, .target = {.module_index = 1}},
-                    {.action = attachment_action::do_attach, .target = {.module_index = 1}},
-                },
-                .program_policies{
-                    sock_addr_bind_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                    sock_addr_bind_verdict(1, BPF_SOCK_ADDR_VERDICT_REJECT),
-                },
-            },
-        },
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_bind_multi_attach_hook, _sock_addr_multi_attach_detach_reattach);
 }
 
-// Three programs all PROCEED_SOFT -> bind allowed. Tests accumulation across more than 2 programs.
+// Three programs all PROCEED_SOFT -> allowed. Tests accumulation across more than 2 programs.
+static const sock_addr_multi_attach_scenario _sock_addr_multi_attach_three_soft = {
+    .program_count = 3,
+    .steps{{
+        .description = "Three soft permits allow the operation",
+        .allowed = true,
+        .verdicts{
+            BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT},
+    }},
+};
+
 TEMPLATE_TEST_CASE("sock_addr_bind_multi_three_soft", "[bind_tests][multi_attach]", ALL_CONNECTION_TEST_PARAMS)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_bind_multi_three_soft",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{
-            sock_addr_bind_module(family),
-            sock_addr_bind_module(family),
-            sock_addr_bind_module(family),
-        },
-        .tests{{
-            .description = "Three soft permits allow bind",
-            .expected_result = connection_test_result::allow,
-            .program_policies{
-                sock_addr_bind_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                sock_addr_bind_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                sock_addr_bind_verdict(2, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-            },
-        }},
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_bind_multi_attach_hook, _sock_addr_multi_attach_three_soft);
 }
 
-// PROCEED_HARD first, PROCEED_SOFT second, with WFP block -> PROCEED_HARD wins, bind allowed.
+// PROCEED_HARD first, PROCEED_SOFT second, with WFP block -> PROCEED_HARD wins, allowed.
 // Validates that HARD is accumulated regardless of program ordering (not just last-wins).
+static const sock_addr_multi_attach_scenario _sock_addr_multi_attach_hard_first_overrides_wfp = {
+    .program_count = 2,
+    .wfp_block = true,
+    .steps{{
+        .description = "Hard permit first, soft second, WFP block allows the operation",
+        .allowed = true,
+        .verdicts{BPF_SOCK_ADDR_VERDICT_PROCEED_HARD, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT},
+    }},
+};
+
 TEMPLATE_TEST_CASE(
     "sock_addr_bind_multi_hard_first_overrides_wfp", "[bind_tests][multi_attach]", ALL_CONNECTION_TEST_PARAMS)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_bind_multi_hard_first_overrides_wfp",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{sock_addr_bind_module(family), sock_addr_bind_module(family)},
-        .wfp_filters{{
-            .layer = sock_addr_bind_wfp_layer(family),
-            .local_port = static_cast<uint16_t>(SOCKET_TEST_PORT),
-        }},
-        .tests{{
-            .description = "Hard permit first, soft second, WFP block -> bind allowed",
-            .expected_result = connection_test_result::allow,
-            .program_policies{
-                sock_addr_bind_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_HARD),
-                sock_addr_bind_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-            },
-        }},
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_bind_multi_attach_hook, _sock_addr_multi_attach_hard_first_overrides_wfp);
 }
 
 // REJECT + PROCEED_HARD -> REJECT wins (higher priority). Validates that PROCEED_HARD cannot override REJECT.
+static const sock_addr_multi_attach_scenario _sock_addr_multi_attach_reject_beats_hard = {
+    .program_count = 2,
+    .steps{{
+        .description = "Reject from first program overrides hard permit from second",
+        .allowed = false,
+        .verdicts{BPF_SOCK_ADDR_VERDICT_REJECT, BPF_SOCK_ADDR_VERDICT_PROCEED_HARD},
+    }},
+};
+
 TEMPLATE_TEST_CASE("sock_addr_bind_multi_reject_beats_hard", "[bind_tests][multi_attach]", ALL_CONNECTION_TEST_PARAMS)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_bind_multi_reject_beats_hard",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{sock_addr_bind_module(family), sock_addr_bind_module(family)},
-        .tests{{
-            .description = "Reject from first program overrides hard permit from second",
-            .expected_server_bind_error = WSAEACCES,
-            .program_policies{
-                sock_addr_bind_verdict(0, BPF_SOCK_ADDR_VERDICT_REJECT),
-                sock_addr_bind_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_HARD),
-            },
-        }},
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_bind_multi_attach_hook, _sock_addr_multi_attach_reject_beats_hard);
 }
 
 // PROCEED_HARD + REJECT (reversed) -> REJECT wins. Tests that REJECT short-circuits even after PROCEED_HARD.
+static const sock_addr_multi_attach_scenario _sock_addr_multi_attach_hard_then_reject = {
+    .program_count = 2,
+    .steps{{
+        .description = "Hard permit followed by reject denies the operation",
+        .allowed = false,
+        .verdicts{BPF_SOCK_ADDR_VERDICT_PROCEED_HARD, BPF_SOCK_ADDR_VERDICT_REJECT},
+    }},
+};
+
 TEMPLATE_TEST_CASE("sock_addr_bind_multi_hard_then_reject", "[bind_tests][multi_attach]", ALL_CONNECTION_TEST_PARAMS)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_bind_multi_hard_then_reject",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{sock_addr_bind_module(family), sock_addr_bind_module(family)},
-        .tests{{
-            .description = "Hard permit then reject -> reject wins",
-            .expected_server_bind_error = WSAEACCES,
-            .program_policies{
-                sock_addr_bind_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_HARD),
-                sock_addr_bind_verdict(1, BPF_SOCK_ADDR_VERDICT_REJECT),
-            },
-        }},
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_bind_multi_attach_hook, _sock_addr_multi_attach_hard_then_reject);
 }
 
-// Third program is decisive: two PROCEED_SOFT then one REJECT -> bind denied.
+// Third program is decisive: two PROCEED_SOFT then one REJECT -> denied.
 // Validates that the accumulator processes all N programs, not just the first two.
+static const sock_addr_multi_attach_scenario _sock_addr_multi_attach_third_rejects = {
+    .program_count = 3,
+    .steps{{
+        .description = "Third program rejects after two soft permits",
+        .allowed = false,
+        .verdicts{BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT, BPF_SOCK_ADDR_VERDICT_REJECT},
+    }},
+};
+
 TEMPLATE_TEST_CASE("sock_addr_bind_multi_third_rejects", "[bind_tests][multi_attach]", ALL_CONNECTION_TEST_PARAMS)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_bind_multi_third_rejects",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{
-            sock_addr_bind_module(family),
-            sock_addr_bind_module(family),
-            sock_addr_bind_module(family),
-        },
-        .tests{{
-            .description = "Third program rejects after two soft permits",
-            .expected_server_bind_error = WSAEACCES,
-            .program_policies{
-                sock_addr_bind_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                sock_addr_bind_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                sock_addr_bind_verdict(2, BPF_SOCK_ADDR_VERDICT_REJECT),
-            },
-        }},
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_bind_multi_attach_hook, _sock_addr_multi_attach_third_rejects);
 }
 
-// Third program provides decisive PROCEED_HARD permit with WFP block -> bind allowed.
+// Third program provides decisive PROCEED_HARD permit with WFP block -> allowed.
 // Validates accumulator reaches the third program and PROCEED_HARD overrides WFP.
+static const sock_addr_multi_attach_scenario _sock_addr_multi_attach_third_hard_overrides_wfp = {
+    .program_count = 3,
+    .wfp_block = true,
+    .steps{{
+        .description = "Third program hard permit overrides WFP block",
+        .allowed = true,
+        .verdicts{
+            BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT, BPF_SOCK_ADDR_VERDICT_PROCEED_HARD},
+    }},
+};
+
 TEMPLATE_TEST_CASE(
     "sock_addr_bind_multi_third_hard_overrides_wfp", "[bind_tests][multi_attach]", ALL_CONNECTION_TEST_PARAMS)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_bind_multi_third_hard_overrides_wfp",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{
-            sock_addr_bind_module(family),
-            sock_addr_bind_module(family),
-            sock_addr_bind_module(family),
-        },
-        .wfp_filters{{
-            .layer = sock_addr_bind_wfp_layer(family),
-            .local_port = static_cast<uint16_t>(SOCKET_TEST_PORT),
-        }},
-        .tests{{
-            .description = "Third program hard permit overrides WFP block",
-            .expected_result = connection_test_result::allow,
-            .program_policies{
-                sock_addr_bind_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                sock_addr_bind_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                sock_addr_bind_verdict(2, BPF_SOCK_ADDR_VERDICT_PROCEED_HARD),
-            },
-        }},
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_bind_multi_attach_hook, _sock_addr_multi_attach_third_hard_overrides_wfp);
 }
 
 // Detach first program: 3 programs with first=REJECT -> denied. Detach first -> two PROCEED_SOFTs remain -> allowed.
+static const sock_addr_multi_attach_scenario _sock_addr_multi_attach_detach_first = {
+    .program_count = 3,
+    .steps{
+        {
+            .description = "With first program rejecting, the operation is denied",
+            .allowed = false,
+            .verdicts{
+                BPF_SOCK_ADDR_VERDICT_REJECT, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT},
+        },
+        {
+            .description = "After detaching first program, the operation is allowed",
+            .allowed = true,
+            .before{{.action = attachment_action::do_detach, .target = {.module_index = 0}}},
+            .verdicts{std::nullopt, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT},
+        },
+    },
+};
+
 TEMPLATE_TEST_CASE("sock_addr_bind_multi_detach_first", "[bind_tests][multi_attach]", ALL_CONNECTION_TEST_PARAMS)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_bind_multi_detach_first",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{
-            sock_addr_bind_module(family),
-            sock_addr_bind_module(family),
-            sock_addr_bind_module(family),
-        },
-        .tests{
-            {
-                .description = "With first program rejecting, bind is denied",
-                .expected_server_bind_error = WSAEACCES,
-                .program_policies{
-                    sock_addr_bind_verdict(0, BPF_SOCK_ADDR_VERDICT_REJECT),
-                    sock_addr_bind_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                    sock_addr_bind_verdict(2, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                },
-            },
-            {
-                .description = "After detaching first program, bind succeeds",
-                .expected_result = connection_test_result::allow,
-                .before{{.action = attachment_action::do_detach, .target = {.module_index = 0}}},
-                .program_policies{
-                    sock_addr_bind_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                    sock_addr_bind_verdict(2, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                },
-            },
-        },
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_bind_multi_attach_hook, _sock_addr_multi_attach_detach_first);
 }
 
 // Detach last program: 3 programs with last=REJECT -> denied. Detach last -> two PROCEED_SOFTs remain -> allowed.
+static const sock_addr_multi_attach_scenario _sock_addr_multi_attach_detach_last = {
+    .program_count = 3,
+    .steps{
+        {
+            .description = "With last program rejecting, the operation is denied",
+            .allowed = false,
+            .verdicts{
+                BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT, BPF_SOCK_ADDR_VERDICT_REJECT},
+        },
+        {
+            .description = "After detaching last program, the operation is allowed",
+            .allowed = true,
+            .before{{.action = attachment_action::do_detach, .target = {.module_index = 2}}},
+            .verdicts{BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT, std::nullopt},
+        },
+    },
+};
+
 TEMPLATE_TEST_CASE("sock_addr_bind_multi_detach_last", "[bind_tests][multi_attach]", ALL_CONNECTION_TEST_PARAMS)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_bind_multi_detach_last",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{
-            sock_addr_bind_module(family),
-            sock_addr_bind_module(family),
-            sock_addr_bind_module(family),
-        },
-        .tests{
-            {
-                .description = "With last program rejecting, bind is denied",
-                .expected_server_bind_error = WSAEACCES,
-                .program_policies{
-                    sock_addr_bind_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                    sock_addr_bind_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                    sock_addr_bind_verdict(2, BPF_SOCK_ADDR_VERDICT_REJECT),
-                },
-            },
-            {
-                .description = "After detaching last program, bind succeeds",
-                .expected_result = connection_test_result::allow,
-                .before{{.action = attachment_action::do_detach, .target = {.module_index = 2}}},
-                .program_policies{
-                    sock_addr_bind_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                    sock_addr_bind_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                },
-            },
-        },
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_bind_multi_attach_hook, _sock_addr_multi_attach_detach_last);
 }
 
 // ===========================================================================
@@ -2877,9 +2858,7 @@ TEST_CASE("listen_helper_functions_validation_tcp_v4", "[sock_addr_tests][helper
     // and returns -1.
     SAFE_REQUIRE(results.set_redirect_context == -1);
 
-    // bpf_get_socket_cookie returns 0 at the listen layer — the WFP transport_endpoint_handle
-    // is not exposed at ALE_AUTH_LISTEN and is explicitly zeroed by the classify callback.
-    SAFE_REQUIRE(results.socket_cookie == 0);
+    SAFE_REQUIRE(results.socket_cookie > 0);
 
     closesocket(sock);
     printf("Listen helper functions validation test completed successfully for IPv4\n");
@@ -2980,10 +2959,263 @@ TEST_CASE("listen_helper_functions_validation_tcp_v6", "[sock_addr_tests][helper
     SAFE_REQUIRE(results.is_admin >= 0);
     SAFE_REQUIRE(results.is_admin <= 1);
     SAFE_REQUIRE(results.set_redirect_context == -1);
-    SAFE_REQUIRE(results.socket_cookie == 0);
-
+    SAFE_REQUIRE(results.socket_cookie > 0);
     closesocket(sock);
     printf("Listen helper functions validation test completed successfully for IPv6\n");
+}
+
+// ---------------------------------------------------------------------------
+// Socket cookie -> access token validation.
+// ---------------------------------------------------------------------------
+
+/**
+ * @brief RAII wrapper around a WFP filter-engine session (FwpmEngineOpen0/FwpmEngineClose0).
+ */
+class wfp_engine_session_t
+{
+  public:
+    wfp_engine_session_t()
+    {
+        SAFE_REQUIRE(FwpmEngineOpen0(nullptr, RPC_C_AUTHN_DEFAULT, nullptr, nullptr, &_engine_handle) == ERROR_SUCCESS);
+    }
+    ~wfp_engine_session_t()
+    {
+        if (_engine_handle != nullptr) {
+            FwpmEngineClose0(_engine_handle);
+        }
+    }
+    wfp_engine_session_t(const wfp_engine_session_t&) = delete;
+    wfp_engine_session_t&
+    operator=(const wfp_engine_session_t&) = delete;
+
+    HANDLE
+    get() const { return _engine_handle; }
+
+  private:
+    HANDLE _engine_handle = nullptr;
+};
+
+/**
+ * @brief Enable SE_DEBUG_NAME in the current process token; required by FwpsOpenToken0.
+ */
+static void
+enable_debug_privilege()
+{
+    HANDLE process_token = nullptr;
+    SAFE_REQUIRE(OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &process_token) != 0);
+    LUID luid = {};
+    SAFE_REQUIRE(LookupPrivilegeValueW(nullptr, SE_DEBUG_NAME, &luid) != 0);
+    TOKEN_PRIVILEGES privileges = {};
+    privileges.PrivilegeCount = 1;
+    privileges.Privileges[0].Luid = luid;
+    privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    bool result = AdjustTokenPrivileges(process_token, FALSE, &privileges, 0, nullptr, nullptr) != 0;
+    // AdjustTokenPrivileges can succeed while silently not enabling the privilege (e.g., if the
+    // token doesn't hold it); capture GetLastError() immediately so that case is diagnosable.
+    DWORD last_error = GetLastError();
+    CloseHandle(process_token);
+    SAFE_REQUIRE(result);
+    SAFE_REQUIRE(last_error == ERROR_SUCCESS);
+}
+
+/**
+ * @brief Resolve the localTokenModifiedId LUID (as a raw 64-bit value) for the WFP ALE endpoint
+ * identified by socket_cookie (a bpf_get_socket_cookie() value / WFP transport endpoint handle).
+ */
+static uint64_t
+get_local_token_modified_id(HANDLE engine_handle, uint64_t socket_cookie)
+{
+    FWPS_ALE_ENDPOINT_PROPERTIES0* properties = nullptr;
+    DWORD result = FwpsAleEndpointGetById0(engine_handle, socket_cookie, &properties);
+    SAFE_REQUIRE(result == ERROR_SUCCESS);
+    SAFE_REQUIRE(properties != nullptr);
+    uint64_t local_token_modified_id = properties->localTokenModifiedId;
+    printf(
+        "WFP endpoint ID 0x%llx: localTokenModifiedId=0x%llx\n",
+        static_cast<unsigned long long>(socket_cookie),
+        static_cast<unsigned long long>(local_token_modified_id));
+    FwpmFreeMemory0(reinterpret_cast<void**>(&properties));
+    return local_token_modified_id;
+}
+
+/**
+ * @brief Return the string SID for the user represented by an access token.
+ */
+static std::wstring
+get_sid_string_from_token(HANDLE token)
+{
+    DWORD size = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+    SAFE_REQUIRE(size != 0);
+    std::vector<uint8_t> buffer(size);
+    SAFE_REQUIRE(GetTokenInformation(token, TokenUser, buffer.data(), size, &size) != 0);
+    const TOKEN_USER* token_user = reinterpret_cast<const TOKEN_USER*>(buffer.data());
+    LPWSTR sid_string = nullptr;
+    SAFE_REQUIRE(ConvertSidToStringSidW(token_user->User.Sid, &sid_string) != 0);
+    std::wstring wide_sid;
+    if (sid_string != nullptr) {
+        wide_sid = sid_string;
+        LocalFree(sid_string);
+    }
+    return wide_sid;
+}
+
+/**
+ * @brief Return the string SID for the test process's own token.
+ */
+static std::wstring
+get_current_process_sid_string()
+{
+    HANDLE process_token = nullptr;
+    SAFE_REQUIRE(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &process_token) != 0);
+    std::wstring sid = get_sid_string_from_token(process_token);
+    CloseHandle(process_token);
+    return sid;
+}
+
+TEMPLATE_TEST_CASE(
+    "socket_cookie_access_token_validation",
+    "[sock_addr_tests][helper_validation][socket_cookie_access_token_validation]",
+    ALL_CONNECTION_TEST_PARAMS)
+{
+    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
+    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
+    const bool is_v4 = (family == AF_INET);
+    const bool is_tcp = (protocol == IPPROTO_TCP);
+
+    native_module_helper_t helper;
+    helper.initialize("cgroup_sock_addr_socket_cookie", _is_main_thread);
+
+    struct bpf_object* object = bpf_object__open(helper.get_file_name().c_str());
+    bpf_object_ptr object_ptr(object);
+    SAFE_REQUIRE(object != nullptr);
+    SAFE_REQUIRE(bpf_object__load(object) == 0);
+
+    bpf_map* cookie_map = bpf_object__find_map_by_name(object, "socket_cookie_capture_map");
+    SAFE_REQUIRE(cookie_map != nullptr);
+
+    // hook_id values must match socket_cookie_hook_id_t in cgroup_sock_addr_socket_cookie.c.
+    enum : uint32_t
+    {
+        HOOK_BIND4 = 1,
+        HOOK_BIND6,
+        HOOK_LISTEN4,
+        HOOK_LISTEN6,
+        HOOK_CONNECT4,
+        HOOK_CONNECT6,
+        HOOK_CONNECT_AUTHORIZATION4,
+        HOOK_CONNECT_AUTHORIZATION6,
+        HOOK_RECV_ACCEPT4,
+        HOOK_RECV_ACCEPT6,
+    };
+
+    struct hook_spec
+    {
+        const char* program_name;
+        bpf_attach_type attach_type;
+        uint32_t hook_id;
+    };
+
+    std::vector<hook_spec> hooks{
+        {is_v4 ? "capture_connect4" : "capture_connect6",
+         is_v4 ? BPF_CGROUP_INET4_CONNECT : BPF_CGROUP_INET6_CONNECT,
+         is_v4 ? HOOK_CONNECT4 : HOOK_CONNECT6},
+        {is_v4 ? "capture_connect_authorization4" : "capture_connect_authorization6",
+         is_v4 ? BPF_CGROUP_INET4_CONNECT_AUTHORIZATION : BPF_CGROUP_INET6_CONNECT_AUTHORIZATION,
+         is_v4 ? HOOK_CONNECT_AUTHORIZATION4 : HOOK_CONNECT_AUTHORIZATION6},
+        {is_v4 ? "capture_recv_accept4" : "capture_recv_accept6",
+         is_v4 ? BPF_CGROUP_INET4_RECV_ACCEPT : BPF_CGROUP_INET6_RECV_ACCEPT,
+         is_v4 ? HOOK_RECV_ACCEPT4 : HOOK_RECV_ACCEPT6},
+        {is_v4 ? "capture_bind4" : "capture_bind6",
+         is_v4 ? BPF_CGROUP_INET4_BIND : BPF_CGROUP_INET6_BIND,
+         is_v4 ? HOOK_BIND4 : HOOK_BIND6},
+    };
+
+    if (is_tcp) {
+        // The server is a dual-stack IPv6 socket, so its listen operation is classified only
+        // at the IPv6 ALE layer even when the connection being tested is IPv4.
+        hooks.push_back({"capture_listen6", BPF_CGROUP_INET6_LISTEN, HOOK_LISTEN6});
+    }
+
+    std::vector<_bind_attach_guard> attach_guards(hooks.size());
+    for (size_t i = 0; i < hooks.size(); ++i) {
+        const auto& hook = hooks[i];
+        bpf_program* program = bpf_object__find_program_by_name(object, hook.program_name);
+        SAFE_REQUIRE(program != nullptr);
+        int result = bpf_prog_attach(bpf_program__fd(program), 0, hook.attach_type, 0);
+        SAFE_REQUIRE(result == 0);
+        auto& guard = attach_guards[i];
+        guard.program = program;
+        guard.compartment_id = 0;
+        guard.attach_type = hook.attach_type;
+        guard.attached = true;
+    }
+
+    // Trigger every attached hook with a real client/server exchange on SOCKET_TEST_PORT.
+    // A dual-stack (v4-mapped v6) wildcard-bound server triggers programs at both the v4 and
+    // v6 BPF hooks, depending on the address used to connect/send.
+    std::unique_ptr<client_socket_t> client;
+    std::unique_ptr<receiver_socket_t> server;
+    if (is_tcp) {
+        server =
+            std::make_unique<stream_server_socket_t>(SOCK_STREAM, IPPROTO_TCP, static_cast<uint16_t>(SOCKET_TEST_PORT));
+        client = std::make_unique<stream_client_socket_t>(SOCK_STREAM, IPPROTO_TCP, static_cast<uint16_t>(0));
+    } else {
+        server = std::make_unique<datagram_server_socket_t>(
+            SOCK_DGRAM, IPPROTO_UDP, static_cast<uint16_t>(SOCKET_TEST_PORT));
+        client = std::make_unique<datagram_client_socket_t>(SOCK_DGRAM, IPPROTO_UDP, static_cast<uint16_t>(0));
+    }
+    server->post_async_receive();
+    execute_connection_attempt(client, server, family, connection_test_result::allow, SOCKET_TEST_PORT);
+
+    // Collect the captured cookies, resolve each to a localTokenModifiedId, and verify they
+    // all resolve to the same access token as the test process's own token.
+    wfp_engine_session_t engine;
+
+    std::vector<uint64_t> local_token_modified_ids;
+    for (const auto& hook : hooks) {
+        uint64_t cookie = 0;
+        int lookup_result = bpf_map_lookup_elem(bpf_map__fd(cookie_map), &hook.hook_id, &cookie);
+
+        printf(
+            "Socket cookie for hook %s: lookup_result=%d cookie=0x%llx\n",
+            hook.program_name,
+            lookup_result,
+            static_cast<unsigned long long>(cookie));
+
+        SAFE_REQUIRE(lookup_result == 0);
+        SAFE_REQUIRE(cookie != 0);
+
+        local_token_modified_ids.push_back(get_local_token_modified_id(engine.get(), cookie));
+    }
+
+    // All the sockets involved were created by this same test process, so every hook's
+    // local modified id is expected to be identical.
+    SAFE_REQUIRE(!local_token_modified_ids.empty());
+    for (size_t i = 1; i < local_token_modified_ids.size(); ++i) {
+        SAFE_REQUIRE(local_token_modified_ids[i] == local_token_modified_ids[0]);
+    }
+
+    LUID modified_luid = *reinterpret_cast<const LUID*>(&local_token_modified_ids[0]);
+
+    HANDLE resolved_token = nullptr;
+    // FwpsOpenToken0 requires the caller's token to have the SeDebugPrivilege privilege enabled.
+    enable_debug_privilege();
+    SAFE_REQUIRE(FwpsOpenToken0(engine.get(), modified_luid, TOKEN_QUERY, &resolved_token) == ERROR_SUCCESS);
+    SAFE_REQUIRE(resolved_token != nullptr);
+
+    std::wstring resolved_sid = get_sid_string_from_token(resolved_token);
+    CloseHandle(resolved_token);
+
+    std::wstring own_process_sid = get_current_process_sid_string();
+
+    wprintf(L"Resolved token SID: %s, own process SID: %s\n", resolved_sid.c_str(), own_process_sid.c_str());
+    SAFE_REQUIRE(resolved_sid == own_process_sid);
+
+    printf(
+        "Socket cookie access token validation completed successfully for %s/%s\n",
+        is_v4 ? "IPv4" : "IPv6",
+        is_tcp ? "TCP" : "UDP");
 }
 
 // Test listen hook enforcement using bpf_prog_attach (libbpf-compat path).
@@ -3147,486 +3379,143 @@ TEMPLATE_TEST_CASE("connection_test_listen_hard_permit", "[sock_addr_tests]", tc
 // These mirror the bind multi-attach tests but are TCP-only (listen is a
 // TCP operation). Each test loads multiple independent instances of
 // cgroup_sock_addr, each with its own listen_connection_policy_map.
+// The shared _sock_addr_multi_attach_* scenarios are defined with the bind
+// multi-attach tests above.
 // ---------------------------------------------------------------------------
 
-/**
- * @brief Create a module_spec for the sock_addr-aligned listen hook.
- */
-static module_spec
-sock_addr_listen_module(
-    ADDRESS_FAMILY family,
-    attach_method_t attach_method = attach_method_t::ebpf_program_attach,
-    std::optional<uint32_t> compartment_id = std::nullopt)
-{
-    return {
-        .object_file = "cgroup_sock_addr",
-        .programs{
-            {.program_name = (family == AF_INET) ? "authorize_listen4" : "authorize_listen6",
-             .attach_type = (family == AF_INET) ? BPF_CGROUP_INET4_LISTEN : BPF_CGROUP_INET6_LISTEN,
-             .attach_method = attach_method,
-             .compartment_id = compartment_id}},
-    };
-}
-
-/**
- * @brief Create a program_policy_spec that sets a listen verdict for a specific module.
- */
-static program_policy_spec
-sock_addr_listen_verdict(size_t module_index, uint32_t verdict)
-{
-    return {.target = {.module_index = module_index}, .listen_verdict = verdict};
-}
-
-/**
- * @brief Return the WFP layer GUID for listen (ALE_AUTH_LISTEN) given address family.
- */
-static GUID
-sock_addr_listen_wfp_layer(ADDRESS_FAMILY family)
-{
-    return (family == AF_INET) ? FWPM_LAYER_ALE_AUTH_LISTEN_V4 : FWPM_LAYER_ALE_AUTH_LISTEN_V6;
-}
+// Hook descriptor for the sock_addr-aligned listen hook (cgroup/listen4 / cgroup/listen6).
+static const sock_addr_multi_attach_hook _sock_addr_listen_multi_attach_hook = {
+    .object_file = "cgroup_sock_addr",
+    .ipv4 = {"authorize_listen4", BPF_CGROUP_INET4_LISTEN, &FWPM_LAYER_ALE_AUTH_LISTEN_V4},
+    .ipv6 = {"authorize_listen6", BPF_CGROUP_INET6_LISTEN, &FWPM_LAYER_ALE_AUTH_LISTEN_V6},
+    .set_verdict = [](program_policy_spec& policy, uint32_t verdict) { policy.listen_verdict = verdict; },
+    .expect_denied = [](connection_test_params& test) { test.expected_listen_error = WSAEACCES; },
+};
 
 // Two programs both PROCEED_SOFT -> listen allowed.
 TEMPLATE_TEST_CASE("sock_addr_listen_multi_all_soft", "[sock_addr_tests][multi_attach]", tcp_v4_params, tcp_v6_params)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_listen_multi_all_soft",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{sock_addr_listen_module(family), sock_addr_listen_module(family)},
-        .tests{{
-            .description = "Two soft permits allow listen",
-            .expected_result = connection_test_result::allow,
-            .program_policies{
-                sock_addr_listen_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                sock_addr_listen_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-            },
-        }},
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_listen_multi_attach_hook, _sock_addr_multi_attach_all_soft);
 }
 
 // Second program REJECT -> listen denied.
 TEMPLATE_TEST_CASE(
     "sock_addr_listen_multi_second_rejects", "[sock_addr_tests][multi_attach]", tcp_v4_params, tcp_v6_params)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_listen_multi_second_rejects",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{sock_addr_listen_module(family), sock_addr_listen_module(family)},
-        .tests{{
-            .description = "Second program rejects after first soft permit",
-            .expected_listen_error = WSAEACCES,
-            .program_policies{
-                sock_addr_listen_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                sock_addr_listen_verdict(1, BPF_SOCK_ADDR_VERDICT_REJECT),
-            },
-        }},
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_listen_multi_attach_hook, _sock_addr_multi_attach_second_rejects);
 }
 
 // First program REJECT (short-circuit) -> listen denied.
 TEMPLATE_TEST_CASE(
     "sock_addr_listen_multi_first_rejects", "[sock_addr_tests][multi_attach]", tcp_v4_params, tcp_v6_params)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_listen_multi_first_rejects",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{sock_addr_listen_module(family), sock_addr_listen_module(family)},
-        .tests{{
-            .description = "First program rejects, short-circuits accumulation",
-            .expected_listen_error = WSAEACCES,
-            .program_policies{
-                sock_addr_listen_verdict(0, BPF_SOCK_ADDR_VERDICT_REJECT),
-                sock_addr_listen_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-            },
-        }},
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_listen_multi_attach_hook, _sock_addr_multi_attach_first_rejects);
 }
 
 // Mix of PROCEED_SOFT + PROCEED_HARD -> accumulated verdict is PROCEED_HARD -> listen allowed.
 TEMPLATE_TEST_CASE(
     "sock_addr_listen_multi_soft_hard_mix", "[sock_addr_tests][multi_attach]", tcp_v4_params, tcp_v6_params)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_listen_multi_soft_hard_mix",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{sock_addr_listen_module(family), sock_addr_listen_module(family)},
-        .tests{{
-            .description = "Soft and hard permits allow listen",
-            .expected_result = connection_test_result::allow,
-            .program_policies{
-                sock_addr_listen_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                sock_addr_listen_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_HARD),
-            },
-        }},
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_listen_multi_attach_hook, _sock_addr_multi_attach_soft_hard_mix);
 }
 
 // Multi-program with WFP block: both programs return PROCEED_SOFT -> listen denied.
 TEMPLATE_TEST_CASE(
     "sock_addr_listen_multi_soft_blocked_by_wfp", "[sock_addr_tests][multi_attach]", tcp_v4_params, tcp_v6_params)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_listen_multi_soft_blocked_by_wfp",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{sock_addr_listen_module(family), sock_addr_listen_module(family)},
-        .wfp_filters{{
-            .layer = sock_addr_listen_wfp_layer(family),
-            .local_port = static_cast<uint16_t>(SOCKET_TEST_PORT),
-        }},
-        .tests{{
-            .description = "Two soft permits cannot override WFP block",
-            .expected_listen_error = WSAEACCES,
-            .program_policies{
-                sock_addr_listen_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                sock_addr_listen_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-            },
-        }},
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_listen_multi_attach_hook, _sock_addr_multi_attach_soft_blocked_by_wfp);
 }
 
 // Multi-program with WFP block: HARD permit overrides WFP -> listen allowed.
 TEMPLATE_TEST_CASE(
     "sock_addr_listen_multi_hard_overrides_wfp", "[sock_addr_tests][multi_attach]", tcp_v4_params, tcp_v6_params)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_listen_multi_hard_overrides_wfp",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{sock_addr_listen_module(family), sock_addr_listen_module(family)},
-        .wfp_filters{{
-            .layer = sock_addr_listen_wfp_layer(family),
-            .local_port = static_cast<uint16_t>(SOCKET_TEST_PORT),
-        }},
-        .tests{{
-            .description = "Hard permit from second program overrides WFP block",
-            .expected_result = connection_test_result::allow,
-            .program_policies{
-                sock_addr_listen_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                sock_addr_listen_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_HARD),
-            },
-        }},
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_listen_multi_attach_hook, _sock_addr_multi_attach_hard_overrides_wfp);
 }
 
 // PROCEED_HARD first, PROCEED_SOFT second, with WFP block -> listen allowed.
 TEMPLATE_TEST_CASE(
     "sock_addr_listen_multi_hard_first_overrides_wfp", "[sock_addr_tests][multi_attach]", tcp_v4_params, tcp_v6_params)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_listen_multi_hard_first_overrides_wfp",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{sock_addr_listen_module(family), sock_addr_listen_module(family)},
-        .wfp_filters{{
-            .layer = sock_addr_listen_wfp_layer(family),
-            .local_port = static_cast<uint16_t>(SOCKET_TEST_PORT),
-        }},
-        .tests{{
-            .description = "Hard permit first, soft second, WFP block allows listen",
-            .expected_result = connection_test_result::allow,
-            .program_policies{
-                sock_addr_listen_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_HARD),
-                sock_addr_listen_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-            },
-        }},
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_listen_multi_attach_hook, _sock_addr_multi_attach_hard_first_overrides_wfp);
 }
 
 // REJECT + HARD -> REJECT wins (higher priority).
 TEMPLATE_TEST_CASE(
     "sock_addr_listen_multi_reject_beats_hard", "[sock_addr_tests][multi_attach]", tcp_v4_params, tcp_v6_params)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_listen_multi_reject_beats_hard",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{sock_addr_listen_module(family), sock_addr_listen_module(family)},
-        .tests{{
-            .description = "Reject from first program overrides hard permit from second",
-            .expected_listen_error = WSAEACCES,
-            .program_policies{
-                sock_addr_listen_verdict(0, BPF_SOCK_ADDR_VERDICT_REJECT),
-                sock_addr_listen_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_HARD),
-            },
-        }},
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_listen_multi_attach_hook, _sock_addr_multi_attach_reject_beats_hard);
 }
 
 // PROCEED_HARD + REJECT -> REJECT wins.
 TEMPLATE_TEST_CASE(
     "sock_addr_listen_multi_hard_then_reject", "[sock_addr_tests][multi_attach]", tcp_v4_params, tcp_v6_params)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_listen_multi_hard_then_reject",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{sock_addr_listen_module(family), sock_addr_listen_module(family)},
-        .tests{{
-            .description = "Hard permit followed by reject denies listen",
-            .expected_listen_error = WSAEACCES,
-            .program_policies{
-                sock_addr_listen_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_HARD),
-                sock_addr_listen_verdict(1, BPF_SOCK_ADDR_VERDICT_REJECT),
-            },
-        }},
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_listen_multi_attach_hook, _sock_addr_multi_attach_hard_then_reject);
 }
 
 // Detach middle program: 3 programs with middle=REJECT -> denied. Detach middle -> allowed.
 TEMPLATE_TEST_CASE(
     "sock_addr_listen_multi_detach_middle", "[sock_addr_tests][multi_attach]", tcp_v4_params, tcp_v6_params)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_listen_multi_detach_middle",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{
-            sock_addr_listen_module(family),
-            sock_addr_listen_module(family),
-            sock_addr_listen_module(family),
-        },
-        .tests{
-            {
-                .description = "With middle program rejecting, listen is denied",
-                .expected_listen_error = WSAEACCES,
-                .program_policies{
-                    sock_addr_listen_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                    sock_addr_listen_verdict(1, BPF_SOCK_ADDR_VERDICT_REJECT),
-                    sock_addr_listen_verdict(2, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                },
-            },
-            {
-                .description = "After detaching middle program, listen succeeds",
-                .expected_result = connection_test_result::allow,
-                .before{{.action = attachment_action::do_detach, .target = {.module_index = 1}}},
-                .program_policies{
-                    sock_addr_listen_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                    sock_addr_listen_verdict(2, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                },
-            },
-        },
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_listen_multi_attach_hook, _sock_addr_multi_attach_detach_middle);
 }
 
 // Detach and reattach: both programs initially permit. Reattach the second with REJECT -> listen denied.
 TEMPLATE_TEST_CASE(
     "sock_addr_listen_multi_detach_reattach", "[sock_addr_tests][multi_attach]", tcp_v4_params, tcp_v6_params)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_listen_multi_detach_reattach",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{sock_addr_listen_module(family), sock_addr_listen_module(family)},
-        .tests{
-            {
-                .description = "Both programs soft permit, listen allowed",
-                .expected_result = connection_test_result::allow,
-                .program_policies{
-                    sock_addr_listen_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                    sock_addr_listen_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                },
-            },
-            {
-                .description = "After detach and reattach with reject, listen denied",
-                .expected_listen_error = WSAEACCES,
-                .before{
-                    {.action = attachment_action::do_detach, .target = {.module_index = 1}},
-                    {.action = attachment_action::do_attach, .target = {.module_index = 1}},
-                },
-                .program_policies{
-                    sock_addr_listen_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                    sock_addr_listen_verdict(1, BPF_SOCK_ADDR_VERDICT_REJECT),
-                },
-            },
-        },
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_listen_multi_attach_hook, _sock_addr_multi_attach_detach_reattach);
 }
 
 // Three programs all return PROCEED_SOFT -> listen allowed.
 TEMPLATE_TEST_CASE("sock_addr_listen_multi_three_soft", "[sock_addr_tests][multi_attach]", tcp_v4_params, tcp_v6_params)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_listen_multi_three_soft",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{
-            sock_addr_listen_module(family),
-            sock_addr_listen_module(family),
-            sock_addr_listen_module(family),
-        },
-        .tests{{
-            .description = "Three soft permits allow listen",
-            .expected_result = connection_test_result::allow,
-            .program_policies{
-                sock_addr_listen_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                sock_addr_listen_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                sock_addr_listen_verdict(2, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-            },
-        }},
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_listen_multi_attach_hook, _sock_addr_multi_attach_three_soft);
 }
 
 // Third program rejects after two PROCEED_SOFT verdicts -> listen denied.
 TEMPLATE_TEST_CASE(
     "sock_addr_listen_multi_third_rejects", "[sock_addr_tests][multi_attach]", tcp_v4_params, tcp_v6_params)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_listen_multi_third_rejects",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{
-            sock_addr_listen_module(family),
-            sock_addr_listen_module(family),
-            sock_addr_listen_module(family),
-        },
-        .tests{{
-            .description = "Third program rejects after two soft permits",
-            .expected_listen_error = WSAEACCES,
-            .program_policies{
-                sock_addr_listen_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                sock_addr_listen_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                sock_addr_listen_verdict(2, BPF_SOCK_ADDR_VERDICT_REJECT),
-            },
-        }},
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_listen_multi_attach_hook, _sock_addr_multi_attach_third_rejects);
 }
 
 // Third program provides PROCEED_HARD with a WFP block -> listen allowed.
 TEMPLATE_TEST_CASE(
     "sock_addr_listen_multi_third_hard_overrides_wfp", "[sock_addr_tests][multi_attach]", tcp_v4_params, tcp_v6_params)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_listen_multi_third_hard_overrides_wfp",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{
-            sock_addr_listen_module(family),
-            sock_addr_listen_module(family),
-            sock_addr_listen_module(family),
-        },
-        .wfp_filters{{
-            .layer = sock_addr_listen_wfp_layer(family),
-            .local_port = static_cast<uint16_t>(SOCKET_TEST_PORT),
-        }},
-        .tests{{
-            .description = "Third program hard permit overrides WFP block",
-            .expected_result = connection_test_result::allow,
-            .program_policies{
-                sock_addr_listen_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                sock_addr_listen_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                sock_addr_listen_verdict(2, BPF_SOCK_ADDR_VERDICT_PROCEED_HARD),
-            },
-        }},
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_listen_multi_attach_hook, _sock_addr_multi_attach_third_hard_overrides_wfp);
 }
 
 // Detach first program: first REJECT denies, then two remaining PROCEED_SOFT programs allow.
 TEMPLATE_TEST_CASE(
     "sock_addr_listen_multi_detach_first", "[sock_addr_tests][multi_attach]", tcp_v4_params, tcp_v6_params)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_listen_multi_detach_first",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{
-            sock_addr_listen_module(family),
-            sock_addr_listen_module(family),
-            sock_addr_listen_module(family),
-        },
-        .tests{
-            {
-                .description = "With first program rejecting, listen is denied",
-                .expected_listen_error = WSAEACCES,
-                .program_policies{
-                    sock_addr_listen_verdict(0, BPF_SOCK_ADDR_VERDICT_REJECT),
-                    sock_addr_listen_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                    sock_addr_listen_verdict(2, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                },
-            },
-            {
-                .description = "After detaching first program, listen succeeds",
-                .expected_result = connection_test_result::allow,
-                .before{{.action = attachment_action::do_detach, .target = {.module_index = 0}}},
-                .program_policies{
-                    sock_addr_listen_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                    sock_addr_listen_verdict(2, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                },
-            },
-        },
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_listen_multi_attach_hook, _sock_addr_multi_attach_detach_first);
 }
 
 // Detach last program: last REJECT denies, then two remaining PROCEED_SOFT programs allow.
 TEMPLATE_TEST_CASE(
     "sock_addr_listen_multi_detach_last", "[sock_addr_tests][multi_attach]", tcp_v4_params, tcp_v6_params)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
-    execute_connection_test({
-        .name = "sock_addr_listen_multi_detach_last",
-        .address_family = family,
-        .protocol = protocol,
-        .modules{
-            sock_addr_listen_module(family),
-            sock_addr_listen_module(family),
-            sock_addr_listen_module(family),
-        },
-        .tests{
-            {
-                .description = "With last program rejecting, listen is denied",
-                .expected_listen_error = WSAEACCES,
-                .program_policies{
-                    sock_addr_listen_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                    sock_addr_listen_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                    sock_addr_listen_verdict(2, BPF_SOCK_ADDR_VERDICT_REJECT),
-                },
-            },
-            {
-                .description = "After detaching last program, listen succeeds",
-                .expected_result = connection_test_result::allow,
-                .before{{.action = attachment_action::do_detach, .target = {.module_index = 2}}},
-                .program_policies{
-                    sock_addr_listen_verdict(0, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                    sock_addr_listen_verdict(1, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT),
-                },
-            },
-        },
-    });
+    run_sock_addr_multi_attach_scenario<TestType>(
+        _sock_addr_listen_multi_attach_hook, _sock_addr_multi_attach_detach_last);
 }
 
 // ---------------------------------------------------------------------------
@@ -3637,21 +3526,34 @@ TEMPLATE_TEST_CASE(
 // ALE_AUTH_LISTEN_V6 and cannot exercise BPF_CGROUP_INET4_LISTEN.
 // ---------------------------------------------------------------------------
 
-struct listen_filter_scope_scenario
+struct sock_addr_multi_attach_scope_scenario
 {
-    const char* name;
-    ebpf_sock_addr_verdict_t specific_verdicts[2];
-    ebpf_sock_addr_verdict_t wildcard_verdicts[2];
-    int expected_error;
+    const char* name{nullptr};
+    ebpf_sock_addr_verdict_t specific_verdicts[2]{};
+    ebpf_sock_addr_verdict_t wildcard_verdicts[2]{};
+    bool allowed{false};
 };
 
-template <size_t scenario_count>
+/**
+ * @brief Run wildcard and compartment-specific scope scenarios against a sock_addr hook.
+ *
+ * Attaches two programs to DEFAULT_COMPARTMENT_ID and two with the wildcard compartment ID, in the
+ * requested order, then runs each scenario as a connection test step.
+ *
+ * The bind wildcard/specific tests intentionally keep their own runner, which also exercises
+ * both dual-stack and family-specific sockets.
+ *
+ * @tparam TestType TEMPLATE_TEST_CASE type tuple of (address_family, protocol).
+ */
+template <typename TestType, size_t scenario_count>
 static void
-test_listen_multi_attach_wildcard_and_specific(
-    ADDRESS_FAMILY address_family,
+run_sock_addr_multi_attach_scope_scenarios(
+    const sock_addr_multi_attach_hook& hook,
     bool attach_wildcard_first,
-    const listen_filter_scope_scenario (&scenarios)[scenario_count])
+    const sock_addr_multi_attach_scope_scenario (&scenarios)[scenario_count])
 {
+    constexpr ADDRESS_FAMILY address_family = std::tuple_element_t<0, TestType>::value;
+    constexpr IPPROTO protocol = std::tuple_element_t<1, TestType>::value;
     constexpr uint32_t program_count_per_group = 2;
     constexpr uint32_t program_count = program_count_per_group * 2;
 
@@ -3664,7 +3566,7 @@ test_listen_multi_attach_wildcard_and_specific(
         const uint32_t compartment_id = specific ? DEFAULT_COMPARTMENT_ID : UNSPECIFIED_COMPARTMENT_ID;
         for (uint32_t i = 0; i < program_count_per_group; i++) {
             modules.emplace_back(
-                sock_addr_listen_module(address_family, attach_method_t::bpf_prog_attach, compartment_id));
+                sock_addr_multi_attach_module(hook, address_family, attach_method_t::bpf_prog_attach, compartment_id));
             is_specific.emplace_back(specific);
         }
     };
@@ -3681,10 +3583,9 @@ test_listen_multi_attach_wildcard_and_specific(
     tests.reserve(scenario_count);
     for (const auto& scenario : scenarios) {
         connection_test_params test{.description = scenario.name};
-        if (scenario.expected_error == 0) {
-            test.expected_result = connection_test_result::allow;
-        } else {
-            test.expected_listen_error = scenario.expected_error;
+        test.expected_result = scenario.allowed ? connection_test_result::allow : connection_test_result::block;
+        if (!scenario.allowed) {
+            hook.expect_denied(test);
         }
 
         uint32_t specific_index = 0;
@@ -3692,15 +3593,16 @@ test_listen_multi_attach_wildcard_and_specific(
         for (uint32_t i = 0; i < program_count; i++) {
             const ebpf_sock_addr_verdict_t verdict = is_specific[i] ? scenario.specific_verdicts[specific_index++]
                                                                     : scenario.wildcard_verdicts[wildcard_index++];
-            test.program_policies.emplace_back(sock_addr_listen_verdict(i, verdict));
+            program_policy_spec policy{.target = {.module_index = i}};
+            hook.set_verdict(policy, verdict);
+            test.program_policies.emplace_back(policy);
         }
         tests.emplace_back(std::move(test));
     }
 
     execute_connection_test({
-        .name = "sock_addr_listen_multi_wildcard_and_specific",
         .address_family = address_family,
-        .protocol = IPPROTO_TCP,
+        .protocol = protocol,
         .modules = std::move(modules),
         .tests = std::move(tests),
     });
@@ -3710,24 +3612,29 @@ test_listen_multi_attach_wildcard_and_specific(
 TEMPLATE_TEST_CASE(
     "sock_addr_listen_multi_specific_reject", "[sock_addr_tests][multi_attach]", tcp_v4_params, tcp_v6_params)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    const listen_filter_scope_scenario scenarios[] = {
+    const sock_addr_multi_attach_scope_scenario scenarios[] = {
         {
             "Specific reject overrides wildcard hard permit",
             {BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT, BPF_SOCK_ADDR_VERDICT_REJECT},
             {BPF_SOCK_ADDR_VERDICT_PROCEED_HARD, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT},
-            WSAEACCES,
+            false,
         },
         {
             "Specific reject overrides wildcard soft permits",
             {BPF_SOCK_ADDR_VERDICT_REJECT, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT},
             {BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT},
-            WSAEACCES,
+            false,
         },
     };
 
-    SECTION("specific attached first") { test_listen_multi_attach_wildcard_and_specific(family, false, scenarios); }
-    SECTION("wildcard attached first") { test_listen_multi_attach_wildcard_and_specific(family, true, scenarios); }
+    SECTION("specific attached first")
+    {
+        run_sock_addr_multi_attach_scope_scenarios<TestType>(_sock_addr_listen_multi_attach_hook, false, scenarios);
+    }
+    SECTION("wildcard attached first")
+    {
+        run_sock_addr_multi_attach_scope_scenarios<TestType>(_sock_addr_listen_multi_attach_hook, true, scenarios);
+    }
 }
 
 // A matching wildcard reject is expected to override compartment-specific soft permits in either attach order.
@@ -3735,18 +3642,23 @@ TEMPLATE_TEST_CASE(
 TEMPLATE_TEST_CASE(
     "sock_addr_listen_multi_wildcard_reject", "[sock_addr_tests][multi_attach][!mayfail]", tcp_v4_params, tcp_v6_params)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    const listen_filter_scope_scenario scenarios[] = {
+    const sock_addr_multi_attach_scope_scenario scenarios[] = {
         {
             "Wildcard reject overrides specific soft permits",
             {BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT},
             {BPF_SOCK_ADDR_VERDICT_REJECT, BPF_SOCK_ADDR_VERDICT_REJECT},
-            WSAEACCES,
+            false,
         },
     };
 
-    SECTION("specific attached first") { test_listen_multi_attach_wildcard_and_specific(family, false, scenarios); }
-    SECTION("wildcard attached first") { test_listen_multi_attach_wildcard_and_specific(family, true, scenarios); }
+    SECTION("specific attached first")
+    {
+        run_sock_addr_multi_attach_scope_scenarios<TestType>(_sock_addr_listen_multi_attach_hook, false, scenarios);
+    }
+    SECTION("wildcard attached first")
+    {
+        run_sock_addr_multi_attach_scope_scenarios<TestType>(_sock_addr_listen_multi_attach_hook, true, scenarios);
+    }
 }
 
 // A compartment-specific hard permit can revoke write rights before the wildcard filter runs.
@@ -3757,18 +3669,23 @@ TEMPLATE_TEST_CASE(
     tcp_v4_params,
     tcp_v6_params)
 {
-    constexpr ADDRESS_FAMILY family = std::tuple_element_t<0, TestType>::value;
-    const listen_filter_scope_scenario scenarios[] = {
+    const sock_addr_multi_attach_scope_scenario scenarios[] = {
         {
             "Wildcard reject overrides specific hard permit",
             {BPF_SOCK_ADDR_VERDICT_PROCEED_HARD, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT},
             {BPF_SOCK_ADDR_VERDICT_REJECT, BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT},
-            WSAEACCES,
+            false,
         },
     };
 
-    SECTION("specific attached first") { test_listen_multi_attach_wildcard_and_specific(family, false, scenarios); }
-    SECTION("wildcard attached first") { test_listen_multi_attach_wildcard_and_specific(family, true, scenarios); }
+    SECTION("specific attached first")
+    {
+        run_sock_addr_multi_attach_scope_scenarios<TestType>(_sock_addr_listen_multi_attach_hook, false, scenarios);
+    }
+    SECTION("wildcard attached first")
+    {
+        run_sock_addr_multi_attach_scope_scenarios<TestType>(_sock_addr_listen_multi_attach_hook, true, scenarios);
+    }
 }
 
 TEST_CASE("attach_sock_addr_programs", "[sock_addr_tests]")

@@ -345,27 +345,33 @@ DECLARE_ALL_TEST_CASES("libbpf program", "[libbpf]", _test_libbpf_program);
 static void
 _test_libbpf_subprogram(ebpf_execution_type_t execution_type)
 {
-    _test_helper_libbpf test_helper;
+    _test_helper_end_to_end test_helper;
     test_helper.initialize();
+    program_info_provider_t sample_program_info;
+    REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_SAMPLE) == EBPF_SUCCESS);
 
     const char* file_name =
-        (execution_type == EBPF_EXECUTION_NATIVE ? "bindmonitor_bpf2bpf_um.dll" : "bindmonitor_bpf2bpf.o");
+        (execution_type == EBPF_EXECUTION_NATIVE ? "bpf2bpf_loop_um.dll" : "bpf2bpf_loop.o");
     struct bpf_object* object = bpf_object__open(file_name);
     REQUIRE(object != nullptr);
 
     // Test bpf_object__find_program_by_name().
-    struct bpf_program* program = bpf_object__find_program_by_name(object, "BindMonitor_Callee");
-    REQUIRE(program == nullptr);
-    program = bpf_object__find_program_by_name(object, "BindMonitor_Caller");
-    REQUIRE(program != nullptr);
+    REQUIRE(bpf_object__find_program_by_name(object, "increment") == nullptr);
+    REQUIRE(bpf_object__find_program_by_name(object, "stack_frame_test") == nullptr);
+    struct bpf_program* loop_program = bpf_object__find_program_by_name(object, "caller_with_loop");
+    REQUIRE(loop_program != nullptr);
+    struct bpf_program* stack_program = bpf_object__find_program_by_name(object, "stack_frame_test_entry");
+    REQUIRE(stack_program != nullptr);
 
     // Test bpf_object__next_program().
-    REQUIRE(bpf_object__next_program(object, program) == nullptr);
-    REQUIRE(bpf_object__next_program(object, nullptr) == program);
+    REQUIRE(bpf_object__next_program(object, nullptr) == loop_program);
+    REQUIRE(bpf_object__next_program(object, loop_program) == stack_program);
+    REQUIRE(bpf_object__next_program(object, stack_program) == nullptr);
 
-    // Test bpf_object__next_program().
-    REQUIRE(bpf_object__prev_program(object, program) == nullptr);
-    REQUIRE(bpf_object__prev_program(object, nullptr) == program);
+    // Test bpf_object__prev_program().
+    REQUIRE(bpf_object__prev_program(object, nullptr) == stack_program);
+    REQUIRE(bpf_object__prev_program(object, stack_program) == loop_program);
+    REQUIRE(bpf_object__prev_program(object, loop_program) == nullptr);
 
     // Load the program.
     REQUIRE(bpf_object__load(object) == 0);
@@ -891,6 +897,231 @@ _test_libbpf_map(ebpf_execution_type_t execution_type)
 }
 
 DECLARE_ALL_TEST_CASES("libbpf map", "[libbpf]", _test_libbpf_map);
+
+static void
+_test_map_max_entries_program(
+    ebpf_execution_type_t execution_type,
+    bool no_max_entries,
+    const char* object_name_override = nullptr,
+    const char* program_name_override = nullptr,
+    const char* map_name_override = nullptr)
+{
+    _test_helper_end_to_end test_helper;
+    test_helper.initialize();
+
+    single_instance_hook_t hook(EBPF_PROGRAM_TYPE_SAMPLE, EBPF_ATTACH_TYPE_SAMPLE);
+    REQUIRE(hook.initialize() == EBPF_SUCCESS);
+    program_info_provider_t sample_program_info;
+    REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_SAMPLE) == EBPF_SUCCESS);
+
+    const char* object_name =
+        object_name_override ? object_name_override : (no_max_entries ? "map_no_max_entries" : "map_max_entries");
+    std::string file_name = std::string(object_name) + (execution_type == EBPF_EXECUTION_NATIVE ? "_um.dll" : ".o");
+    bpf_object_ptr object(bpf_object__open(file_name.c_str()));
+    REQUIRE(object != nullptr);
+    REQUIRE(ebpf_object_set_execution_type(object.get(), execution_type) == EBPF_SUCCESS);
+    REQUIRE(bpf_object__load(object.get()) == 0);
+
+    const char* program_name =
+        program_name_override ? program_name_override : (no_max_entries ? "map_no_max_entries" : "map_max_entries");
+    const char* map_name =
+        map_name_override ? map_name_override : (no_max_entries ? "no_max_entries_map" : "max_entries_map");
+    bpf_program* program = bpf_object__find_program_by_name(object.get(), program_name);
+    REQUIRE(program != nullptr);
+    bpf_map* map = bpf_object__find_map_by_name(object.get(), map_name);
+    REQUIRE(map != nullptr);
+    REQUIRE(bpf_map__max_entries(map) == 2);
+
+    int map_fd = bpf_map__fd(map);
+    REQUIRE(map_fd >= 0);
+    bpf_map_info map_info{};
+    uint32_t map_info_size = sizeof(map_info);
+    REQUIRE(bpf_obj_get_info_by_fd(map_fd, &map_info, &map_info_size) == 0);
+    REQUIRE(map_info.map_flags == (no_max_entries ? BPF_F_NO_MAX_ENTRIES : 0U));
+
+    // Fill the map from user mode.
+    for (uint32_t key = 0; key < bpf_map__max_entries(map); key++) {
+        uint64_t value = (uint64_t)key * key;
+        REQUIRE(bpf_map_update_elem(map_fd, &key, &value, BPF_ANY) == 0);
+    }
+
+    // A new key beyond max_entries succeeds only for the opted-in map.
+    uint32_t user_key = bpf_map__max_entries(map);
+    uint64_t user_value = (uint64_t)user_key * user_key;
+    int update_result = bpf_map_update_elem(map_fd, &user_key, &user_value, BPF_ANY);
+    REQUIRE((update_result == 0) == no_max_entries);
+    uint64_t found_value = 0;
+    int lookup_result = bpf_map_lookup_elem(map_fd, &user_key, &found_value);
+    REQUIRE((lookup_result == 0) == no_max_entries);
+    if (no_max_entries) {
+        REQUIRE(found_value == user_value);
+    }
+
+    bpf_link_ptr link(bpf_program__attach(program));
+    REQUIRE(link != nullptr);
+
+    // The BPF program attempts to insert another distinct key beyond max_entries.
+    INITIALIZE_SAMPLE_CONTEXT
+    uint32_t program_key = bpf_map__max_entries(map) + 1;
+    ctx->data_start = reinterpret_cast<uint8_t*>(&program_key);
+    ctx->data_end = ctx->data_start + sizeof(program_key);
+    uint32_t program_result = 0;
+    REQUIRE(hook.fire(ctx, &program_result) == EBPF_SUCCESS);
+    REQUIRE((program_result == 0) == no_max_entries);
+
+    found_value = 0;
+    lookup_result = bpf_map_lookup_elem(map_fd, &program_key, &found_value);
+    REQUIRE((lookup_result == 0) == no_max_entries);
+    if (no_max_entries) {
+        REQUIRE(found_value == (uint64_t)program_key * program_key);
+    }
+}
+
+static void
+_test_map_no_max_entries_program(ebpf_execution_type_t execution_type)
+{
+    _test_map_max_entries_program(execution_type, true);
+}
+
+static void
+_test_map_bounded_entries_program(ebpf_execution_type_t execution_type)
+{
+    _test_map_max_entries_program(execution_type, false);
+}
+
+static void
+_test_legacy_map_no_max_entries_program(ebpf_execution_type_t execution_type)
+{
+    _test_map_max_entries_program(execution_type, true, "map_no_max_entries_legacy");
+}
+
+static void
+_test_legacy_map_bounded_entries_program(ebpf_execution_type_t execution_type)
+{
+    _test_map_max_entries_program(execution_type, false, "map_max_entries_legacy");
+}
+
+static void
+_test_legacy_map_compat_program(ebpf_execution_type_t execution_type)
+{
+    _test_map_max_entries_program(execution_type, false, "map_legacy_compat", "map_legacy_compat", "legacy_map");
+}
+
+DECLARE_JIT_TEST_CASES(
+    "libbpf map no max entries program", "[libbpf][map_no_max_entries]", _test_map_no_max_entries_program);
+DECLARE_JIT_TEST_CASES(
+    "libbpf map bounded entries program", "[libbpf][map_no_max_entries]", _test_map_bounded_entries_program);
+DECLARE_JIT_TEST_CASES(
+    "libbpf legacy map no max entries program",
+    "[libbpf][map_no_max_entries][legacy_map]",
+    _test_legacy_map_no_max_entries_program);
+DECLARE_JIT_TEST_CASES(
+    "libbpf legacy map bounded entries program",
+    "[libbpf][map_no_max_entries][legacy_map]",
+    _test_legacy_map_bounded_entries_program);
+DECLARE_JIT_TEST_CASES(
+    "libbpf legacy 32-byte map definition",
+    "[libbpf][map_no_max_entries][legacy_map]",
+    _test_legacy_map_compat_program);
+
+TEST_CASE("libbpf map_no_max_entries_flag", "[libbpf]")
+{
+    _test_helper_libbpf test_helper;
+    test_helper.initialize();
+
+    // Create hash map with BPF_F_NO_MAX_ENTRIES - should allow inserts beyond max_entries.
+    uint32_t max_entries = 4;
+    bpf_map_create_opts opts = {sizeof(opts)};
+    opts.map_flags = BPF_F_NO_MAX_ENTRIES;
+    int map_fd = bpf_map_create(BPF_MAP_TYPE_HASH, "unbounded", sizeof(uint32_t), sizeof(uint64_t), max_entries, &opts);
+    REQUIRE(map_fd >= 0);
+
+    // Fill the map to max_entries.
+    for (uint32_t key = 0; key < max_entries; key++) {
+        uint64_t value = static_cast<uint64_t>(key) * key;
+        REQUIRE(bpf_map_update_elem(map_fd, &key, &value, 0) == 0);
+    }
+
+    // Insert beyond max_entries should succeed.
+    uint32_t extra_key = max_entries;
+    uint64_t extra_value = 0xdeadbeef;
+    REQUIRE(bpf_map_update_elem(map_fd, &extra_key, &extra_value, 0) == 0);
+
+    // Verify the extra entry.
+    uint64_t lookup_value = 0;
+    REQUIRE(bpf_map_lookup_elem(map_fd, &extra_key, &lookup_value) == 0);
+    REQUIRE(lookup_value == 0xdeadbeef);
+
+    Platform::_close(map_fd);
+
+    // Create hash map WITHOUT the flag - should enforce max_entries.
+    int bounded_fd =
+        bpf_map_create(BPF_MAP_TYPE_HASH, "bounded", sizeof(uint32_t), sizeof(uint64_t), max_entries, NULL);
+    REQUIRE(bounded_fd >= 0);
+
+    // Fill the map.
+    for (uint32_t key = 0; key < max_entries; key++) {
+        uint64_t value = static_cast<uint64_t>(key) * key;
+        REQUIRE(bpf_map_update_elem(bounded_fd, &key, &value, 0) == 0);
+    }
+
+    // Insert beyond max_entries should fail.
+    extra_key = max_entries;
+    REQUIRE(bpf_map_update_elem(bounded_fd, &extra_key, &extra_value, 0) < 0);
+
+    Platform::_close(bounded_fd);
+
+    // BPF_F_NO_MAX_ENTRIES on array maps should fail.
+    opts.map_flags = BPF_F_NO_MAX_ENTRIES;
+    int array_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, "bad_array", sizeof(uint32_t), sizeof(uint64_t), 10, &opts);
+    REQUIRE(array_fd < 0);
+}
+
+TEST_CASE("libbpf inner map flag compatibility", "[libbpf][map_no_max_entries]")
+{
+    const auto outer_type = GENERATE(BPF_MAP_TYPE_ARRAY_OF_MAPS, BPF_MAP_TYPE_HASH_OF_MAPS);
+    const uint32_t template_flags = GENERATE(0U, BPF_F_NO_MAX_ENTRIES);
+    CAPTURE(outer_type, template_flags);
+
+    _test_helper_libbpf test_helper;
+    test_helper.initialize();
+
+    bpf_map_create_opts inner_opts = {sizeof(inner_opts)};
+    inner_opts.map_flags = template_flags;
+    int template_fd = bpf_map_create(BPF_MAP_TYPE_HASH, "template", sizeof(uint32_t), sizeof(uint64_t), 2, &inner_opts);
+    REQUIRE(template_fd >= 0);
+
+    inner_opts.map_flags = template_flags ^ BPF_F_NO_MAX_ENTRIES;
+    int mismatched_fd =
+        bpf_map_create(BPF_MAP_TYPE_HASH, "mismatched", sizeof(uint32_t), sizeof(uint64_t), 2, &inner_opts);
+    REQUIRE(mismatched_fd >= 0);
+
+    bpf_map_create_opts outer_opts = {sizeof(outer_opts)};
+    outer_opts.inner_map_fd = template_fd;
+    int outer_fd = bpf_map_create(outer_type, "outer", sizeof(uint32_t), sizeof(uint32_t), 2, &outer_opts);
+    REQUIRE(outer_fd >= 0);
+
+    uint32_t key = 0;
+    REQUIRE(bpf_map_update_elem(outer_fd, &key, &mismatched_fd, BPF_ANY) < 0);
+    REQUIRE(bpf_map_update_elem(outer_fd, &key, &template_fd, BPF_ANY) == 0);
+
+    bpf_map_info template_info = {};
+    uint32_t info_size = sizeof(template_info);
+    REQUIRE(bpf_obj_get_info_by_fd(template_fd, &template_info, &info_size) == 0);
+    uint32_t inner_id = 0;
+    REQUIRE(bpf_map_lookup_elem(outer_fd, &key, &inner_id) == 0);
+    REQUIRE(inner_id == template_info.id);
+
+    // A rejected replacement must leave the previously inserted map unchanged.
+    REQUIRE(bpf_map_update_elem(outer_fd, &key, &mismatched_fd, BPF_EXIST) < 0);
+    REQUIRE(bpf_map_lookup_elem(outer_fd, &key, &inner_id) == 0);
+    REQUIRE(inner_id == template_info.id);
+    REQUIRE(bpf_map_update_elem(outer_fd, &key, &template_fd, BPF_EXIST) == 0);
+
+    Platform::_close(outer_fd);
+    Platform::_close(mismatched_fd);
+    Platform::_close(template_fd);
+}
 
 TEST_CASE("libbpf create queue", "[libbpf]")
 {
@@ -4507,47 +4738,48 @@ TEST_CASE("sequential_tail_call", "[libbpf]")
     REQUIRE(opts.retval == -EBPF_NO_MORE_TAIL_CALLS);
 }
 
-bind_action_t
-emulate_bind_tail_call(std::function<ebpf_result_t(void*, uint32_t*)>& invoke, uint64_t pid, const char* appid)
+uint32_t
+emulate_sample_tail_call(std::function<ebpf_result_t(void*, uint32_t*)>& invoke)
 {
     uint32_t result;
-    std::string app_id = appid;
-    INITIALIZE_BIND_CONTEXT
-    ctx->app_id_start = (uint8_t*)app_id.c_str();
-    ctx->app_id_end = (uint8_t*)(app_id.c_str()) + app_id.size();
-    ctx->process_id = pid;
-    ctx->operation = BIND_OPERATION_BIND;
+    INITIALIZE_SAMPLE_CONTEXT
 
     REQUIRE(invoke(reinterpret_cast<void*>(ctx), &result) == EBPF_SUCCESS);
 
-    return static_cast<bind_action_t>(result);
+    return result;
 }
 
-TEST_CASE("bind_tail_call_max_exceed", "[libbpf]")
+TEST_CASE("sample_tail_call_max_exceed", "[libbpf]")
 {
     const int TOTAL_TAIL_CALL = MAX_TAIL_CALL_CNT + 2;
 
     _test_helper_end_to_end test_helper;
     test_helper.initialize();
 
-    program_info_provider_t bind_program_info;
-    REQUIRE(bind_program_info.initialize(EBPF_PROGRAM_TYPE_BIND) == EBPF_SUCCESS);
+    program_info_provider_t sample_program_info;
+    REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_SAMPLE) == EBPF_SUCCESS);
 
-    struct bpf_object* object = bpf_object__open("tail_call_max_exceed_um.dll");
+        const char* file_name =
+    #if defined(CONFIG_BPF_JIT_DISABLED)
+        "tail_call_max_exceed_um.dll";
+    #else
+        "tail_call_max_exceed.o";
+    #endif
+        struct bpf_object* object = bpf_object__open(file_name);
     REQUIRE(object != nullptr);
 
     // Load the BPF program.
     REQUIRE(bpf_object__load(object) == 0);
 
     // Get the map used to store the next program to call.
-    struct bpf_map* map = bpf_object__find_map_by_name(object, "bind_tail_call_map");
+    struct bpf_map* map = bpf_object__find_map_by_name(object, "sample_tail_call_map");
     REQUIRE(map != nullptr);
 
     // Get the fd of the prog array map.
     fd_t map_fd = bpf_map__fd(map);
     REQUIRE(map_fd > 0);
 
-    std::string first_program_name{"bind_test_caller"};
+    std::string first_program_name{"sample_test_caller"};
     struct bpf_program* first_program = bpf_object__find_program_by_name(object, first_program_name.c_str());
     REQUIRE(first_program != nullptr);
 
@@ -4567,21 +4799,20 @@ TEST_CASE("bind_tail_call_max_exceed", "[libbpf]")
     REQUIRE(bpf_map_get_next_key(map_fd, &key, &key) < 0);
     REQUIRE(errno == ENOENT);
 
-    // Create a hook for the bind program.
-    single_instance_hook_t hook(EBPF_PROGRAM_TYPE_BIND, EBPF_ATTACH_TYPE_BIND);
+    // Create a hook for the sample program.
+    single_instance_hook_t hook(EBPF_PROGRAM_TYPE_SAMPLE, EBPF_ATTACH_TYPE_SAMPLE);
     REQUIRE(hook.initialize() == EBPF_SUCCESS);
 
     // Attach the hook.
     bpf_link_ptr link;
     uint32_t ifindex = 0;
-    uint64_t fake_pid = 123456;
     REQUIRE(hook.attach_link(first_program_fd, &ifindex, sizeof(ifindex), &link) == EBPF_SUCCESS);
 
     std::function<ebpf_result_t(void*, uint32_t*)> invoke =
         [&hook](_Inout_ void* context, _Out_ uint32_t* result) -> ebpf_result_t { return hook.fire(context, result); };
 
-    // Binding to the port should be denied because the number of tail call programs exceeds MAX_TAIL_CALL_COUNT.
-    REQUIRE(emulate_bind_tail_call(invoke, fake_pid, "fake_app_1") == BIND_DENY);
+    // The final program returns 1. A result of 2 proves execution stopped when the tail call limit was reached.
+    REQUIRE(emulate_sample_tail_call(invoke) == 2);
 
     hook.detach_and_close_link(&link);
 }
@@ -4946,10 +5177,10 @@ _utility_test(ebpf_execution_type_t execution_type)
     const char dll_name[] = "utility_um.dll";
     const char obj_name[] = "utility.o";
     test_helper.initialize();
-    single_instance_hook_t hook(EBPF_PROGRAM_TYPE_BIND, EBPF_ATTACH_TYPE_BIND);
+    single_instance_hook_t hook(EBPF_PROGRAM_TYPE_SAMPLE, EBPF_ATTACH_TYPE_SAMPLE);
     REQUIRE(hook.initialize() == EBPF_SUCCESS);
     program_info_provider_t sample_program_info;
-    REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_BIND) == EBPF_SUCCESS);
+    REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_SAMPLE) == EBPF_SUCCESS);
 
     const char* file_name = (execution_type == EBPF_EXECUTION_NATIVE ? dll_name : obj_name);
     struct bpf_object* process_object = bpf_object__open(file_name);
@@ -4965,8 +5196,7 @@ _utility_test(ebpf_execution_type_t execution_type)
     REQUIRE(link != nullptr);
 
     // Now run the ebpf program.
-    INITIALIZE_BIND_CONTEXT
-    ctx->operation = BIND_OPERATION_BIND;
+    INITIALIZE_SAMPLE_CONTEXT
 
     uint32_t result;
     REQUIRE(hook.fire(ctx, &result) == EBPF_SUCCESS);
@@ -4989,10 +5219,10 @@ _strings_test(ebpf_execution_type_t execution_type)
     const char dll_name[] = "strings_um.dll";
     const char obj_name[] = "strings.o";
     test_helper.initialize();
-    single_instance_hook_t hook(EBPF_PROGRAM_TYPE_BIND, EBPF_ATTACH_TYPE_BIND);
+    single_instance_hook_t hook(EBPF_PROGRAM_TYPE_SAMPLE, EBPF_ATTACH_TYPE_SAMPLE);
     REQUIRE(hook.initialize() == EBPF_SUCCESS);
     program_info_provider_t sample_program_info;
-    REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_BIND) == EBPF_SUCCESS);
+    REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_SAMPLE) == EBPF_SUCCESS);
 
     const char* file_name = (execution_type == EBPF_EXECUTION_NATIVE ? dll_name : obj_name);
     struct bpf_object* process_object = bpf_object__open(file_name);
@@ -5008,8 +5238,7 @@ _strings_test(ebpf_execution_type_t execution_type)
     REQUIRE(string_link != nullptr);
 
     // Now run the ebpf program.
-    INITIALIZE_BIND_CONTEXT
-    ctx->operation = BIND_OPERATION_BIND;
+    INITIALIZE_SAMPLE_CONTEXT
 
     uint32_t result{};
     REQUIRE(hook.fire(ctx, &result) == EBPF_SUCCESS);
@@ -5030,10 +5259,10 @@ _program_flags_test(ebpf_execution_type_t execution_type)
     const char dll_name[] = "utility_um.dll";
     const char obj_name[] = "utility.o";
     test_helper.initialize();
-    single_instance_hook_t hook(EBPF_PROGRAM_TYPE_BIND, EBPF_ATTACH_TYPE_BIND);
+    single_instance_hook_t hook(EBPF_PROGRAM_TYPE_SAMPLE, EBPF_ATTACH_TYPE_SAMPLE);
     REQUIRE(hook.initialize() == EBPF_SUCCESS);
     program_info_provider_t sample_program_info;
-    REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_BIND) == EBPF_SUCCESS);
+    REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_SAMPLE) == EBPF_SUCCESS);
 
     const char* file_name = (execution_type == EBPF_EXECUTION_NATIVE ? dll_name : obj_name);
     struct bpf_object* process_object = bpf_object__open(file_name);
@@ -5072,8 +5301,7 @@ _program_flags_test(ebpf_execution_type_t execution_type)
     REQUIRE(client_data->prog_attach_flags == 0xCCCCCCCC);
 
     // Now run the ebpf program.
-    INITIALIZE_BIND_CONTEXT
-    ctx->operation = BIND_OPERATION_BIND;
+    INITIALIZE_SAMPLE_CONTEXT
 
     uint32_t result;
     REQUIRE(hook.fire(ctx, &result) == EBPF_SUCCESS);

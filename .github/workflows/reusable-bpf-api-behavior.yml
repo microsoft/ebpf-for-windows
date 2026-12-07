@@ -1,3 +1,6 @@
+# Copyright (c) eBPF for Windows contributors
+# SPDX-License-Identifier: MIT
+---
 name: BPF API behavior
 
 on:
@@ -10,12 +13,12 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Harden Runner
-        uses: step-security/harden-runner@05e31511f85b41b11d1cf0ef85d0992719546e2c
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab  # v2.24.0
         with:
           egress-policy: audit
 
       - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Read stable kernel version
         shell: bash
@@ -159,7 +162,7 @@ jobs:
             --output "$RUNNER_TEMP/bpf-api-linux.tsv"
 
       - name: Upload stable Linux behavior
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: bpf-api-linux
           path: ${{ runner.temp }}/bpf-api-linux.tsv
@@ -187,22 +190,24 @@ jobs:
     needs:
       - stable_linux
       - windows
+    # A skipped Windows test job succeeds without uploading a current-run artifact.
+    if: needs.windows.outputs.should_skip != 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - name: Harden Runner
-        uses: step-security/harden-runner@05e31511f85b41b11d1cf0ef85d0992719546e2c
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab  # v2.24.0
         with:
           egress-policy: audit
 
       - name: Download stable Linux behavior
-        uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: bpf-api-linux
           path: artifacts/linux
 
       - name: Download Windows behavior
-        uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: Artifacts-bpf_api_behavior_windows-x64-Debug
           path: artifacts/windows

@@ -13,6 +13,7 @@
 #include "capture_helper.hpp"
 #include "catch_wrapper.hpp"
 #include "common_tests.h"
+#include "cxplat_fault_injection.h"
 #include "device_helper.hpp"
 #include "ebpf_core.h"
 #include "ebpf_store_helper.h"
@@ -546,206 +547,6 @@ bad_map_name_um(ebpf_execution_type_t execution_type)
     bpf_object__close(unique_object.release());
 }
 
-typedef struct _process_entry
-{
-    uint32_t count;
-    uint8_t name[64];
-} process_entry_t;
-
-typedef struct _audit_entry
-{
-    uint64_t logon_id;
-    int32_t is_admin;
-} audit_entry_t;
-
-uint32_t
-get_bind_count_for_pid(fd_t map_fd, uint64_t pid)
-{
-    process_entry_t entry{};
-    bpf_map_lookup_elem(map_fd, &pid, &entry);
-
-    return entry.count;
-}
-
-static void
-_validate_bind_audit_entry(fd_t map_fd, uint64_t pid)
-{
-    audit_entry_t entry = {0};
-    int result = bpf_map_lookup_elem(map_fd, &pid, &entry);
-    REQUIRE(result == 0);
-
-    REQUIRE(entry.is_admin == -1);
-
-    REQUIRE(entry.logon_id != 0);
-    SECURITY_LOGON_SESSION_DATA* data = NULL;
-    result = LsaGetLogonSessionData((PLUID)&entry.logon_id, &data);
-    REQUIRE(result == ERROR_SUCCESS);
-
-    LsaFreeReturnBuffer(data);
-}
-
-bind_action_t
-emulate_bind(std::function<ebpf_result_t(void*, uint32_t*)>& invoke, uint64_t pid, const char* appid)
-{
-    uint32_t result;
-    std::string app_id = appid;
-    INITIALIZE_BIND_CONTEXT
-
-    ctx->app_id_start = (uint8_t*)app_id.c_str();
-    ctx->app_id_end = (uint8_t*)(app_id.c_str()) + app_id.size();
-    ctx->process_id = pid;
-    ctx->operation = BIND_OPERATION_BIND;
-    REQUIRE(invoke(reinterpret_cast<void*>(ctx), &result) == EBPF_SUCCESS);
-    return static_cast<bind_action_t>(result);
-}
-
-void
-emulate_unbind(std::function<ebpf_result_t(void*, uint32_t*)>& invoke, uint64_t pid, const char* appid)
-{
-    uint32_t result;
-    std::string app_id = appid;
-    INITIALIZE_BIND_CONTEXT
-
-    ctx->process_id = pid;
-    ctx->operation = BIND_OPERATION_UNBIND;
-    REQUIRE(invoke(ctx, &result) == EBPF_SUCCESS);
-}
-
-void
-set_bind_limit(fd_t map_fd, uint32_t limit)
-{
-    uint32_t limit_key = 0;
-    REQUIRE(bpf_map_update_elem(map_fd, &limit_key, &limit, EBPF_ANY) == EBPF_SUCCESS);
-}
-
-static uint64_t
-_get_current_pid_tgid()
-{
-    return ((uint64_t)GetCurrentProcessId() << 32 | GetCurrentThreadId());
-}
-
-void
-bindmonitor_test(ebpf_execution_type_t execution_type)
-{
-    _test_helper_end_to_end test_helper;
-    test_helper.initialize();
-
-    const char* error_message = nullptr;
-    uint64_t fake_pid = 12345;
-    int result;
-    bpf_object_ptr unique_object;
-    bpf_link_ptr link;
-    fd_t program_fd;
-    uint64_t process_id = _get_current_pid_tgid();
-
-    program_info_provider_t bind_program_info;
-    REQUIRE(bind_program_info.initialize(EBPF_PROGRAM_TYPE_BIND) == EBPF_SUCCESS);
-
-    // Note: We are deliberately using "bindmonitor_um.dll" here as we want the programs to be loaded from
-    // the individual dll, instead of the combined DLL. This helps in testing the DLL stub which is generated
-    // bpf2c.exe tool.
-    const char* file_name = (execution_type == EBPF_EXECUTION_NATIVE ? "bindmonitor_um.dll" : "bindmonitor.o");
-
-    result =
-        ebpf_program_load(file_name, BPF_PROG_TYPE_UNSPEC, execution_type, &unique_object, &program_fd, &error_message);
-
-    if (error_message) {
-        printf("ebpf_program_load failed with %s\n", error_message);
-        ebpf_free((void*)error_message);
-    }
-    REQUIRE(result == 0);
-    fd_t limit_map_fd = bpf_object__find_map_fd_by_name(unique_object.get(), "limits_map");
-    REQUIRE(limit_map_fd > 0);
-    fd_t process_map_fd = bpf_object__find_map_fd_by_name(unique_object.get(), "process_map");
-    REQUIRE(process_map_fd > 0);
-    fd_t audit_map_fd = bpf_object__find_map_fd_by_name(unique_object.get(), "audit_map");
-    REQUIRE(audit_map_fd > 0);
-
-    single_instance_hook_t hook(EBPF_PROGRAM_TYPE_BIND, EBPF_ATTACH_TYPE_BIND);
-    REQUIRE(hook.initialize() == EBPF_SUCCESS);
-
-    uint32_t ifindex = 0;
-    REQUIRE(hook.attach_link(program_fd, &ifindex, sizeof(ifindex), &link) == EBPF_SUCCESS);
-
-    // Apply policy of maximum 2 binds per process
-    set_bind_limit(limit_map_fd, 2);
-
-    std::function<ebpf_result_t(void*, uint32_t*)> invoke =
-        [&hook](_Inout_ void* context, _Out_ uint32_t* result) -> ebpf_result_t { return hook.fire(context, result); };
-    // Bind first port - success
-    REQUIRE(emulate_bind(invoke, fake_pid, "fake_app_1") == BIND_PERMIT_SOFT);
-    REQUIRE(get_bind_count_for_pid(process_map_fd, fake_pid) == 1);
-    _validate_bind_audit_entry(audit_map_fd, process_id);
-
-    // Bind second port - success
-    REQUIRE(emulate_bind(invoke, fake_pid, "fake_app_1") == BIND_PERMIT_SOFT);
-    REQUIRE(get_bind_count_for_pid(process_map_fd, fake_pid) == 2);
-    _validate_bind_audit_entry(audit_map_fd, process_id);
-
-    // Bind third port - blocked
-    REQUIRE(emulate_bind(invoke, fake_pid, "fake_app_1") == BIND_DENY);
-    REQUIRE(get_bind_count_for_pid(process_map_fd, fake_pid) == 2);
-    _validate_bind_audit_entry(audit_map_fd, process_id);
-
-    // Unbind second port
-    emulate_unbind(invoke, fake_pid, "fake_app_1");
-    REQUIRE(get_bind_count_for_pid(process_map_fd, fake_pid) == 1);
-    _validate_bind_audit_entry(audit_map_fd, process_id);
-
-    // Unbind first port
-    emulate_unbind(invoke, fake_pid, "fake_app_1");
-    REQUIRE(get_bind_count_for_pid(process_map_fd, fake_pid) == 0);
-    _validate_bind_audit_entry(audit_map_fd, process_id);
-
-    // Bind from two apps to test enumeration
-    REQUIRE(emulate_bind(invoke, fake_pid, "fake_app_1") == BIND_PERMIT_SOFT);
-    REQUIRE(get_bind_count_for_pid(process_map_fd, fake_pid) == 1);
-    _validate_bind_audit_entry(audit_map_fd, process_id);
-
-    fake_pid = 54321;
-    REQUIRE(emulate_bind(invoke, fake_pid, "fake_app_2") == BIND_PERMIT_SOFT);
-    REQUIRE(get_bind_count_for_pid(process_map_fd, fake_pid) == 1);
-    _validate_bind_audit_entry(audit_map_fd, process_id);
-
-    uint64_t pid;
-    REQUIRE(bpf_map_get_next_key(process_map_fd, NULL, &pid) == 0);
-    REQUIRE(pid != 0);
-    REQUIRE(bpf_map_get_next_key(process_map_fd, &pid, &pid) == 0);
-    REQUIRE(pid != 0);
-    REQUIRE(bpf_map_get_next_key(process_map_fd, &pid, &pid) < 0);
-    REQUIRE(errno == ENOENT);
-
-    hook.detach_and_close_link(&link);
-
-    bpf_object__close(unique_object.release());
-}
-
-static void
-_bindmonitor_bpf2bpf_test(ebpf_execution_type_t execution_type)
-{
-    _test_helper_end_to_end test_helper;
-    test_helper.initialize();
-
-    single_instance_hook_t hook(EBPF_PROGRAM_TYPE_BIND, EBPF_ATTACH_TYPE_BIND);
-    REQUIRE(hook.initialize() == EBPF_SUCCESS);
-
-    program_info_provider_t bind_program_info;
-    REQUIRE(bind_program_info.initialize(EBPF_PROGRAM_TYPE_BIND) == EBPF_SUCCESS);
-
-    const char* file_name =
-        (execution_type == EBPF_EXECUTION_NATIVE ? "bindmonitor_bpf2bpf_um.dll" : "bindmonitor_bpf2bpf.o");
-    program_load_attach_helper_t program_helper;
-    program_helper.initialize(file_name, BPF_PROG_TYPE_BIND, "BindMonitor_Caller", execution_type, nullptr, 0, hook);
-
-    std::function<ebpf_result_t(void*, uint32_t*)> invoke =
-        [&hook](_Inout_ void* context, _Out_ uint32_t* result) -> ebpf_result_t { return hook.fire(context, result); };
-
-    REQUIRE(emulate_bind(invoke, 0, "fake_app_0") == BIND_DENY);
-    REQUIRE(emulate_bind(invoke, 1, "fake_app_1") == BIND_REDIRECT);
-    REQUIRE(emulate_bind(invoke, 2, "fake_app_2") == BIND_PERMIT_SOFT);
-}
-
-// Test noinline subprogram call inside a loop — 10 increments, map should contain 10.
 static void
 _bpf2bpf_loop_test(ebpf_execution_type_t execution_type)
 {
@@ -770,7 +571,7 @@ _bpf2bpf_loop_test(ebpf_execution_type_t execution_type)
     // The program returns the counter value (should be 10).
     REQUIRE(hook_result == 10);
 
-    // Verify the map also contains 10 — proves the loop body ran 10 times.
+    // Verify the map also contains 10 - proves the loop body ran 10 times.
     fd_t map_fd = bpf_object__find_map_fd_by_name(program_helper.get_object(), "bpf2bpf_loop_map");
     REQUIRE(map_fd > 0);
     uint32_t key = 0;
@@ -785,88 +586,104 @@ _callgraph_bpf2bpf_test(ebpf_execution_type_t execution_type)
     _test_helper_end_to_end test_helper;
     test_helper.initialize();
 
-    single_instance_hook_t hook(EBPF_PROGRAM_TYPE_BIND, EBPF_ATTACH_TYPE_BIND);
+    single_instance_hook_t hook(EBPF_PROGRAM_TYPE_SAMPLE, EBPF_ATTACH_TYPE_SAMPLE);
     REQUIRE(hook.initialize() == EBPF_SUCCESS);
 
-    program_info_provider_t bind_program_info;
-    REQUIRE(bind_program_info.initialize(EBPF_PROGRAM_TYPE_BIND) == EBPF_SUCCESS);
+    program_info_provider_t sample_program_info;
+    REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_SAMPLE) == EBPF_SUCCESS);
 
     const char* file_name =
         (execution_type == EBPF_EXECUTION_NATIVE ? "callgraph_bpf2bpf_um.dll" : "callgraph_bpf2bpf.o");
 
-    std::function<ebpf_result_t(void*, uint32_t*)> invoke =
-        [&hook](_Inout_ void* context, _Out_ uint32_t* result) -> ebpf_result_t { return hook.fire(context, result); };
-
     // Test entry_program1: calls S1 and S4 (helper call graph scenario).
+    // Expected return: RESULT_REDIRECT (2).
     {
         program_load_attach_helper_t program_helper;
-        program_helper.initialize(file_name, BPF_PROG_TYPE_BIND, "entry_program1", execution_type, nullptr, 0, hook);
+        program_helper.initialize(
+            file_name, BPF_PROG_TYPE_SAMPLE, "entry_program1", execution_type, nullptr, 0, hook);
 
-        // entry_program1 calls S1 and S4. Expected result is BIND_REDIRECT.
-        REQUIRE(emulate_bind(invoke, 1001, "callgraph_e1") == BIND_REDIRECT);
+        INITIALIZE_SAMPLE_CONTEXT;
+        uint32_t hook_result = 0;
+        REQUIRE(hook.fire(ctx, &hook_result) == EBPF_SUCCESS);
+        REQUIRE(hook_result == 2);
     }
 
     // Test entry_program2: calls S2 (which calls S3) (helper call chain scenario).
+    // Expected return: RESULT_PERMIT (1).
     {
         program_load_attach_helper_t program_helper;
-        program_helper.initialize(file_name, BPF_PROG_TYPE_BIND, "entry_program2", execution_type, nullptr, 0, hook);
+        program_helper.initialize(
+            file_name, BPF_PROG_TYPE_SAMPLE, "entry_program2", execution_type, nullptr, 0, hook);
 
-        // entry_program2 calls S2 (which calls S3). Expected result is BIND_PERMIT_SOFT.
-        REQUIRE(emulate_bind(invoke, 2002, "callgraph_e2") == BIND_PERMIT_SOFT);
+        INITIALIZE_SAMPLE_CONTEXT;
+        uint32_t hook_result = 0;
+        REQUIRE(hook.fire(ctx, &hook_result) == EBPF_SUCCESS);
+        REQUIRE(hook_result == 1);
     }
 
     // Test entry_program3: calls update_map subprogram (map operations scenario).
     {
-        const char* error_message = nullptr;
         bpf_object_ptr unique_object;
         fd_t program_fd;
-        int result;
 
-        result = ebpf_program_load(
-            file_name, BPF_PROG_TYPE_UNSPEC, execution_type, &unique_object, &program_fd, &error_message);
+        struct bpf_object* object = bpf_object__open(file_name);
+        REQUIRE(object != nullptr);
+        REQUIRE(bpf_object__load(object) == 0);
+        unique_object.reset(object);
 
-        if (error_message) {
-            printf("ebpf_program_load failed with %s\n", error_message);
-            ebpf_free((void*)error_message);
-        }
-        REQUIRE(result == 0);
-
-        // Find entry_program3 by name.
         struct bpf_program* prog = bpf_object__find_program_by_name(unique_object.get(), "entry_program3");
         REQUIRE(prog != nullptr);
         program_fd = bpf_program__fd(prog);
         REQUIRE(program_fd > 0);
 
-        fd_t bind_count_map_fd = bpf_object__find_map_fd_by_name(unique_object.get(), "bind_count_map");
-        REQUIRE(bind_count_map_fd > 0);
+        fd_t call_count_map_fd = bpf_object__find_map_fd_by_name(unique_object.get(), "call_count_map");
+        REQUIRE(call_count_map_fd > 0);
 
         bpf_link_ptr link;
-        uint32_t ifindex = 0;
-        REQUIRE(hook.attach_link(program_fd, &ifindex, sizeof(ifindex), &link) == EBPF_SUCCESS);
+        REQUIRE(hook.attach_link(program_fd, nullptr, 0, &link) == EBPF_SUCCESS);
 
         uint64_t fake_pid = 12345;
 
-        // First bind - should succeed and update map count to 1.
-        REQUIRE(emulate_bind(invoke, fake_pid, "fake_app_1") == BIND_PERMIT_SOFT);
+        // First invocation - should succeed and update map count to 1.
+        {
+            sample_program_context_header_t h{0};
+            h.context.uint32_data = (uint32_t)fake_pid;
+            uint32_t hook_result = 0;
+            REQUIRE(hook.fire(&h.context, &hook_result) == EBPF_SUCCESS);
+            REQUIRE(hook_result == 1);
+        }
 
-        // Verify map was updated by the subprogram.
         uint64_t count = 0;
-        REQUIRE(bpf_map_lookup_elem(bind_count_map_fd, &fake_pid, &count) == 0);
+        REQUIRE(bpf_map_lookup_elem(call_count_map_fd, &fake_pid, &count) == 0);
         REQUIRE(count == 1);
 
-        // Second bind - should succeed and update map count to 2.
-        REQUIRE(emulate_bind(invoke, fake_pid, "fake_app_2") == BIND_PERMIT_SOFT);
-        REQUIRE(bpf_map_lookup_elem(bind_count_map_fd, &fake_pid, &count) == 0);
+        // Second invocation - should update map count to 2.
+        {
+            sample_program_context_header_t h{0};
+            h.context.uint32_data = (uint32_t)fake_pid;
+            uint32_t hook_result = 0;
+            REQUIRE(hook.fire(&h.context, &hook_result) == EBPF_SUCCESS);
+            REQUIRE(hook_result == 1);
+        }
+
+        REQUIRE(bpf_map_lookup_elem(call_count_map_fd, &fake_pid, &count) == 0);
         REQUIRE(count == 2);
 
-        // Bind with a different PID - should create a new entry.
+        // Invocation with a different PID - should create a new entry.
         uint64_t fake_pid2 = 67890;
-        REQUIRE(emulate_bind(invoke, fake_pid2, "fake_app_3") == BIND_PERMIT_SOFT);
-        REQUIRE(bpf_map_lookup_elem(bind_count_map_fd, &fake_pid2, &count) == 0);
+        {
+            sample_program_context_header_t h{0};
+            h.context.uint32_data = (uint32_t)fake_pid2;
+            uint32_t hook_result = 0;
+            REQUIRE(hook.fire(&h.context, &hook_result) == EBPF_SUCCESS);
+            REQUIRE(hook_result == 1);
+        }
+
+        REQUIRE(bpf_map_lookup_elem(call_count_map_fd, &fake_pid2, &count) == 0);
         REQUIRE(count == 1);
 
         // Original PID count should still be 2.
-        REQUIRE(bpf_map_lookup_elem(bind_count_map_fd, &fake_pid, &count) == 0);
+        REQUIRE(bpf_map_lookup_elem(call_count_map_fd, &fake_pid, &count) == 0);
         REQUIRE(count == 2);
 
         hook.detach_and_close_link(&link);
@@ -875,14 +692,9 @@ _callgraph_bpf2bpf_test(ebpf_execution_type_t execution_type)
 
     // Test stack_frame_test_entry: verifies that a subprogram does not corrupt the caller's stack.
     {
-        program_info_provider_t sample_program_info;
-        REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_SAMPLE) == EBPF_SUCCESS);
-        single_instance_hook_t sample_hook(EBPF_PROGRAM_TYPE_SAMPLE, EBPF_ATTACH_TYPE_SAMPLE);
-        REQUIRE(sample_hook.initialize() == EBPF_SUCCESS);
-
-        program_load_attach_helper_t program_helper;
         const char* stack_frame_file_name =
             (execution_type == EBPF_EXECUTION_NATIVE ? "bpf2bpf_loop_um.dll" : "bpf2bpf_loop.o");
+        program_load_attach_helper_t program_helper;
         program_helper.initialize(
             stack_frame_file_name,
             BPF_PROG_TYPE_SAMPLE,
@@ -890,135 +702,76 @@ _callgraph_bpf2bpf_test(ebpf_execution_type_t execution_type)
             execution_type,
             nullptr,
             0,
-            sample_hook);
+            hook);
 
         INITIALIZE_SAMPLE_CONTEXT;
         uint32_t hook_result = 0;
-        REQUIRE(sample_hook.fire(ctx, &hook_result) == EBPF_SUCCESS);
+        REQUIRE(hook.fire(ctx, &hook_result) == EBPF_SUCCESS);
         REQUIRE(hook_result == 0);
     }
 }
 
-void
-bindmonitor_tailcall_test(ebpf_execution_type_t execution_type)
+static void
+sample_ring_buffer_test(ebpf_execution_type_t execution_type)
 {
     _test_helper_end_to_end test_helper;
     test_helper.initialize();
-
-    const char* error_message = nullptr;
-    uint64_t fake_pid = 12345;
-    int result;
-    bpf_object_ptr unique_object;
-    bpf_link_ptr link;
-    fd_t program_fd;
-
-    program_info_provider_t bind_program_info;
-    REQUIRE(bind_program_info.initialize(EBPF_PROGRAM_TYPE_BIND) == EBPF_SUCCESS);
-
+    INITIALIZE_SAMPLE_CONTEXT
+    single_instance_hook_t hook(EBPF_PROGRAM_TYPE_SAMPLE, EBPF_ATTACH_TYPE_SAMPLE);
+    REQUIRE(hook.initialize() == EBPF_SUCCESS);
+    program_info_provider_t sample_program_info;
+    REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_SAMPLE) == EBPF_SUCCESS);
     const char* file_name =
-        (execution_type == EBPF_EXECUTION_NATIVE ? "bindmonitor_tailcall_um.dll" : "bindmonitor_tailcall.o");
-    result =
-        ebpf_program_load(file_name, BPF_PROG_TYPE_UNSPEC, execution_type, &unique_object, &program_fd, &error_message);
+        (execution_type == EBPF_EXECUTION_NATIVE ? "test_sample_ringbuf_um.dll" : "test_sample_ringbuf.o");
+
+    // Create a list of fake app IDs and set it to event context.
+    std::string fake_app_ids_prefix = "fake_app";
+    std::vector<std::vector<char>> fake_app_ids;
+    for (int i = 0; i < RING_BUFFER_TEST_EVENT_COUNT; i++) {
+        std::string temp = fake_app_ids_prefix + std::to_string(i);
+        std::vector<char> fake_app_id(temp.begin(), temp.end());
+        fake_app_ids.push_back(fake_app_id);
+    }
+
+    bpf_object_ptr unique_object;
+    int program_fd = -1;
+    const char* error_message = nullptr;
+    int result;
+
+    result = ebpf_program_load(
+        file_name, BPF_PROG_TYPE_UNSPEC, execution_type, &unique_object, &program_fd, &error_message);
 
     if (error_message) {
         printf("ebpf_program_load failed with %s\n", error_message);
         ebpf_free((void*)error_message);
     }
     REQUIRE(result == 0);
-    fd_t limit_map_fd = bpf_object__find_map_fd_by_name(unique_object.get(), "limits_map");
-    REQUIRE(limit_map_fd > 0);
-    fd_t process_map_fd = bpf_object__find_map_fd_by_name(unique_object.get(), "process_map");
-    REQUIRE(process_map_fd > 0);
 
-    // Set up tail calls.
-    struct bpf_program* callee0 = bpf_object__find_program_by_name(unique_object.get(), "BindMonitor_Callee0");
-    REQUIRE(callee0 != nullptr);
-    fd_t callee0_fd = bpf_program__fd(callee0);
-    REQUIRE(callee0_fd > 0);
+    fd_t test_map_fd = bpf_object__find_map_fd_by_name(unique_object.get(), "test_map");
+    REQUIRE(test_map_fd > 0);
 
-    struct bpf_program* callee1 = bpf_object__find_program_by_name(unique_object.get(), "BindMonitor_Callee1");
-    REQUIRE(callee1 != nullptr);
-    fd_t callee1_fd = bpf_program__fd(callee1);
-    REQUIRE(callee1_fd > 0);
-
-    fd_t prog_map_fd = bpf_object__find_map_fd_by_name(unique_object.get(), "prog_array_map");
-    REQUIRE(prog_map_fd > 0);
-
-    uint32_t index = 0;
-    REQUIRE(bpf_map_update_elem(prog_map_fd, &index, &callee0_fd, 0) == 0);
-    index = 1;
-    REQUIRE(bpf_map_update_elem(prog_map_fd, &index, &callee1_fd, 0) == 0);
-
-    // Validate various maps.
-
-    // Validate map-in-maps with "inner_id".
-    struct bpf_map* outer_map = bpf_object__find_map_by_name(unique_object.get(), "dummy_outer_map");
-    REQUIRE(outer_map != nullptr);
-
-    int outer_map_fd = bpf_map__fd(outer_map);
-    REQUIRE(outer_map_fd > 0);
-
-    // Validate map-in-maps with "inner_idx".
-    struct bpf_map* outer_idx_map = bpf_object__find_map_by_name(unique_object.get(), "dummy_outer_idx_map");
-    REQUIRE(outer_idx_map != nullptr);
-
-    int outer_idx_map_fd = bpf_map__fd(outer_idx_map);
-    REQUIRE(outer_idx_map_fd > 0);
-
-    single_instance_hook_t hook(EBPF_PROGRAM_TYPE_BIND, EBPF_ATTACH_TYPE_BIND);
-    REQUIRE(hook.initialize() == EBPF_SUCCESS);
-
-    uint32_t ifindex = 0;
-    REQUIRE(hook.attach_link(program_fd, &ifindex, sizeof(ifindex), &link) == EBPF_SUCCESS);
-
-    // Apply policy of maximum 2 binds per process
-    set_bind_limit(limit_map_fd, 2);
+    bpf_link_ptr link;
+    REQUIRE(hook.attach_link(program_fd, nullptr, 0, &link) == EBPF_SUCCESS);
 
     std::function<ebpf_result_t(void*, uint32_t*)> invoke =
         [&hook](_Inout_ void* context, _Out_ uint32_t* result) -> ebpf_result_t { return hook.fire(context, result); };
-    // Bind first port - success
-    REQUIRE(emulate_bind(invoke, fake_pid, "fake_app_1") == BIND_PERMIT_SOFT);
-    REQUIRE(get_bind_count_for_pid(process_map_fd, fake_pid) == 1);
 
-    // Bind second port - success
-    REQUIRE(emulate_bind(invoke, fake_pid, "fake_app_1") == BIND_PERMIT_SOFT);
-    REQUIRE(get_bind_count_for_pid(process_map_fd, fake_pid) == 2);
-
-    // Bind third port - blocked
-    REQUIRE(emulate_bind(invoke, fake_pid, "fake_app_1") == BIND_DENY);
-    REQUIRE(get_bind_count_for_pid(process_map_fd, fake_pid) == 2);
-
-    // Unbind second port
-    emulate_unbind(invoke, fake_pid, "fake_app_1");
-    REQUIRE(get_bind_count_for_pid(process_map_fd, fake_pid) == 1);
-
-    // Unbind first port
-    emulate_unbind(invoke, fake_pid, "fake_app_1");
-    REQUIRE(get_bind_count_for_pid(process_map_fd, fake_pid) == 0);
-
-    // Bind from two apps to test enumeration
-    REQUIRE(emulate_bind(invoke, fake_pid, "fake_app_1") == BIND_PERMIT_SOFT);
-    REQUIRE(get_bind_count_for_pid(process_map_fd, fake_pid) == 1);
-
-    fake_pid = 54321;
-    REQUIRE(emulate_bind(invoke, fake_pid, "fake_app_2") == BIND_PERMIT_SOFT);
-    REQUIRE(get_bind_count_for_pid(process_map_fd, fake_pid) == 1);
-
-    uint64_t pid;
-    REQUIRE(bpf_map_get_next_key(process_map_fd, NULL, &pid) == 0);
-    REQUIRE(pid != 0);
-    REQUIRE(bpf_map_get_next_key(process_map_fd, &pid, &pid) == 0);
-    REQUIRE(pid != 0);
-    REQUIRE(bpf_map_get_next_key(process_map_fd, &pid, &pid) < 0);
-    REQUIRE(errno == ENOENT);
+    // Test multiple subscriptions to the same ring buffer map, to ensure that the ring buffer map will continue
+    // to provide notifications to the subscriber.
+    for (int i = 0; i < 3; i++) {
+        ring_buffer_api_test_helper(test_map_fd, fake_app_ids, [&](int i) {
+            std::vector<char> fake_app_id = fake_app_ids[i];
+            fake_app_id.push_back('\0');
+            std::string app_id = fake_app_id.data();
+            uint32_t invoke_result = MAXUINT32;
+            ctx->data_start = (uint8_t*)app_id.c_str();
+            ctx->data_end = (uint8_t*)(app_id.c_str()) + app_id.size();
+            REQUIRE(invoke(reinterpret_cast<void*>(ctx), &invoke_result) == EBPF_SUCCESS);
+            REQUIRE(invoke_result == 0);
+        });
+    }
 
     hook.detach_and_close_link(&link);
-
-    index = 0;
-    REQUIRE(bpf_map_update_elem(prog_map_fd, &index, &ebpf_fd_invalid, 0) == 0);
-    index = 1;
-    REQUIRE(bpf_map_update_elem(prog_map_fd, &index, &ebpf_fd_invalid, 0) == 0);
-
     bpf_object__close(unique_object.release());
 }
 
@@ -1059,71 +812,6 @@ negative_ring_buffer_test(ebpf_execution_type_t execution_type)
     uint8_t data = 0;
 #pragma warning(suppress : 4996) // deprecated
     REQUIRE(ebpf_ring_buffer_map_write(map_fd, &data, sizeof(data)) == EBPF_INVALID_ARGUMENT);
-
-    bpf_object__close(unique_object.release());
-}
-
-void
-bindmonitor_ring_buffer_test(ebpf_execution_type_t execution_type)
-{
-    _test_helper_end_to_end test_helper;
-    test_helper.initialize();
-
-    const char* error_message = nullptr;
-    int result;
-    bpf_object_ptr unique_object;
-    bpf_link_ptr link;
-    fd_t program_fd;
-
-    program_info_provider_t bind_program_info;
-    REQUIRE(bind_program_info.initialize(EBPF_PROGRAM_TYPE_BIND) == EBPF_SUCCESS);
-
-    const char* file_name =
-        (execution_type == EBPF_EXECUTION_NATIVE ? "bindmonitor_ringbuf_um.dll" : "bindmonitor_ringbuf.o");
-
-    // Load and attach a bind eBPF program that uses a ring buffer map to notify about bind operations.
-    result =
-        ebpf_program_load(file_name, BPF_PROG_TYPE_UNSPEC, execution_type, &unique_object, &program_fd, &error_message);
-
-    if (error_message) {
-        printf("ebpf_program_load failed with %s\n", error_message);
-        ebpf_free((void*)error_message);
-    }
-    REQUIRE(result == 0);
-
-    fd_t process_map_fd = bpf_object__find_map_fd_by_name(unique_object.get(), "process_map");
-    REQUIRE(process_map_fd > 0);
-
-    single_instance_hook_t hook(EBPF_PROGRAM_TYPE_BIND, EBPF_ATTACH_TYPE_BIND);
-    REQUIRE(hook.initialize() == EBPF_SUCCESS);
-    REQUIRE(hook.attach_link(program_fd, nullptr, 0, &link) == EBPF_SUCCESS);
-
-    // Create a list of fake app IDs and set it to event context.
-    std::string fake_app_ids_prefix = "fake_app";
-    std::vector<std::vector<char>> fake_app_ids;
-    for (int i = 0; i < RING_BUFFER_TEST_EVENT_COUNT; i++) {
-        std::string temp = fake_app_ids_prefix + std::to_string(i);
-        std::vector<char> fake_app_id(temp.begin(), temp.end());
-        fake_app_ids.push_back(fake_app_id);
-    }
-
-    uint64_t fake_pid = 12345;
-    std::function<ebpf_result_t(void*, uint32_t*)> invoke =
-        [&hook](_Inout_ void* context, _Out_ uint32_t* result) -> ebpf_result_t { return hook.fire(context, result); };
-
-    // Test multiple subscriptions to the same ring buffer map, to ensure that the ring buffer map will continue
-    // to provide notifications to the subscriber.
-    for (int i = 0; i < 3; i++) {
-
-        ring_buffer_api_test_helper(process_map_fd, fake_app_ids, [&](int i) {
-            // Emulate bind operation.
-            std::vector<char> fake_app_id = fake_app_ids[i];
-            fake_app_id.push_back('\0');
-            REQUIRE(emulate_bind(invoke, fake_pid + i, fake_app_id.data()) == BIND_PERMIT_SOFT);
-        });
-    }
-
-    hook.detach_and_close_link(&link);
 
     bpf_object__close(unique_object.release());
 }
@@ -1270,6 +958,274 @@ global_variable_test(ebpf_execution_type_t execution_type)
     bpf_object__close(unique_object.release());
 }
 
+/**
+ * @brief State used to temporarily adjust the size of a native global variable section.
+ */
+typedef struct _global_variable_size_mutation
+{
+    int64_t size_adjustment;
+    global_variable_section_info_t* section = nullptr;
+    size_t original_size = 0;
+    bool applied = false;
+} global_variable_size_mutation_t;
+
+/**
+ * @brief Adjust the first native global variable section size for a negative load test.
+ *
+ * @param[in, out] table Native module metadata table.
+ * @param[in, out] context Pointer to a global_variable_size_mutation_t, or NULL to make no change.
+ */
+static void
+_mutate_global_variable_size(_Inout_ metadata_table_t* table, _Inout_opt_ void* context)
+{
+    auto mutation = reinterpret_cast<global_variable_size_mutation_t*>(context);
+    if (mutation == nullptr) {
+        return;
+    }
+
+    if (mutation->applied) {
+        return;
+    }
+
+    global_variable_section_info_t* sections = nullptr;
+    size_t section_count = 0;
+    table->global_variable_sections(&sections, &section_count);
+    if (section_count == 0 || sections == nullptr) {
+        return;
+    }
+
+    mutation->section = sections;
+    mutation->original_size = sections[0].size;
+    sections[0].size = static_cast<size_t>(static_cast<int64_t>(sections[0].size) + mutation->size_adjustment);
+    mutation->applied = true;
+}
+
+/**
+ * @brief Restore a global variable section size changed by _mutate_global_variable_size.
+ *
+ * @param[in, out] context Pointer to a global_variable_size_mutation_t, or NULL if no restoration is needed.
+ */
+static void
+_restore_global_variable_size(_Inout_opt_ void* context)
+{
+    auto mutation = reinterpret_cast<global_variable_size_mutation_t*>(context);
+    if (mutation == nullptr) {
+        return;
+    }
+
+    if (mutation->applied) {
+        mutation->section->size = mutation->original_size;
+    }
+}
+
+/**
+ * @brief State used to temporarily replace a static map initializer target.
+ */
+typedef struct _map_initial_value_target_mutation
+{
+    const char** value = nullptr;
+    const char* original_value = nullptr;
+    bool applied = false;
+} map_initial_value_target_mutation_t;
+
+/**
+ * @brief Replace the first outer_map initializer target with a nonexistent map name.
+ *
+ * @param[in, out] table Native module metadata table.
+ * @param[in, out] context Pointer to a map_initial_value_target_mutation_t, or NULL to make no change.
+ */
+static void
+_mutate_map_initial_value_target(_Inout_ metadata_table_t* table, _Inout_opt_ void* context)
+{
+    auto mutation = reinterpret_cast<map_initial_value_target_mutation_t*>(context);
+    if (mutation == nullptr) {
+        return;
+    }
+
+    if (mutation->applied) {
+        return;
+    }
+
+    map_initial_values_t* initial_values = nullptr;
+    size_t initial_value_count = 0;
+    table->map_initial_values(&initial_values, &initial_value_count);
+    if (initial_value_count == 0 || initial_values == nullptr) {
+        return;
+    }
+
+    size_t map_initial_values_size = initial_values[0].header.total_size;
+    for (size_t index = 0; index < initial_value_count; index++) {
+        map_initial_values_t* current =
+            (map_initial_values_t*)ARRAY_ELEMENT_INDEX(initial_values, index, map_initial_values_size);
+        if (strcmp(current->name, "outer_map") == 0 && current->count > 0) {
+            mutation->value = &current->values[0];
+            mutation->original_value = *mutation->value;
+            *mutation->value = "missing_map";
+            mutation->applied = true;
+            return;
+        }
+    }
+}
+
+/**
+ * @brief Restore a static map initializer target changed by _mutate_map_initial_value_target.
+ *
+ * @param[in, out] context Pointer to a map_initial_value_target_mutation_t, or NULL if no restoration is needed.
+ */
+static void
+_restore_map_initial_value_target(_Inout_opt_ void* context)
+{
+    auto mutation = reinterpret_cast<map_initial_value_target_mutation_t*>(context);
+    if (mutation == nullptr) {
+        return;
+    }
+
+    if (mutation->applied) {
+        *mutation->value = mutation->original_value;
+    }
+}
+
+/**
+ * @brief Scoped registration of a native module metadata hook and its corresponding restoration callback.
+ */
+class scoped_native_module_metadata_hook
+{
+  public:
+    /**
+     * @brief Register a native module metadata hook for the lifetime of this object.
+     *
+     * @param[in] hook Metadata hook to register.
+     * @param[in, out] context Context passed to the metadata and restoration callbacks.
+     * @param[in] restore Callback that restores metadata changed by the hook.
+     */
+    scoped_native_module_metadata_hook(
+        native_module_metadata_hook_t hook, _Inout_ void* context, void (*restore)(_Inout_opt_ void*))
+        : _context(context), _restore(restore)
+    {
+        set_native_module_metadata_hook(hook, context);
+    }
+
+    /**
+     * @brief Clear the metadata hook and restore the mutated metadata.
+     */
+    ~scoped_native_module_metadata_hook()
+    {
+        set_native_module_metadata_hook(nullptr, nullptr);
+        _restore(_context);
+    }
+
+  private:
+    void* _context;
+    void (*_restore)(_Inout_opt_ void*);
+};
+
+/**
+ * @brief Load a sample native program and return the libbpf result without retaining the loaded object.
+ *
+ * @param[in] file_name Native program file name.
+ * @return Zero on success, or a negative errno-compatible error code.
+ */
+static int
+_load_native_program_for_negative_test(_In_z_ const char* file_name)
+{
+    const char* error_message = nullptr;
+    bpf_object_ptr object;
+    fd_t program_fd;
+    int result =
+        ebpf_program_load(file_name, BPF_PROG_TYPE_SAMPLE, EBPF_EXECUTION_NATIVE, &object, &program_fd, &error_message);
+    if (error_message != nullptr) {
+        ebpf_free((void*)error_message);
+    }
+    return result;
+}
+
+// Verify that native global variable initialization rejects both oversized and undersized section metadata, then
+// confirm that the unmodified module still loads successfully after each rejected load.
+TEST_CASE("native global variables reject section size mismatch", "[end_to_end][native][negative]")
+{
+    if (cxplat_fault_injection_is_enabled()) {
+        return;
+    }
+
+    _test_helper_end_to_end test_helper;
+    test_helper.initialize();
+    single_instance_hook_t hook(EBPF_PROGRAM_TYPE_SAMPLE, EBPF_ATTACH_TYPE_SAMPLE);
+    REQUIRE(hook.initialize() == EBPF_SUCCESS);
+    program_info_provider_t sample_program_info;
+    REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_SAMPLE) == EBPF_SUCCESS);
+
+    global_variable_size_mutation_t mutation = {};
+    SECTION("oversized section") { mutation.size_adjustment = 1; }
+    SECTION("undersized section") { mutation.size_adjustment = -1; }
+
+    {
+        scoped_native_module_metadata_hook metadata_hook(
+            _mutate_global_variable_size, &mutation, _restore_global_variable_size);
+        set_native_module_failures(true);
+        int result = _load_native_program_for_negative_test("global_vars_um.dll");
+        set_native_module_failures(false);
+
+        REQUIRE(mutation.applied);
+        REQUIRE(result == -EINVAL);
+    }
+    REQUIRE(_load_native_program_for_negative_test("global_vars_um.dll") == 0);
+}
+
+// Verify that a native map-in-map initializer referencing a nonexistent map is rejected, then confirm that the
+// unmodified initializer succeeds and stores the expected inner map in the outer map.
+TEST_CASE("native map initial values reject missing targets", "[end_to_end][native][negative]")
+{
+    if (cxplat_fault_injection_is_enabled()) {
+        return;
+    }
+
+    _test_helper_end_to_end test_helper;
+    test_helper.initialize();
+    single_instance_hook_t hook(EBPF_PROGRAM_TYPE_SAMPLE, EBPF_ATTACH_TYPE_SAMPLE);
+    REQUIRE(hook.initialize() == EBPF_SUCCESS);
+    program_info_provider_t sample_program_info;
+    REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_SAMPLE) == EBPF_SUCCESS);
+
+    map_initial_value_target_mutation_t mutation = {};
+    {
+        scoped_native_module_metadata_hook metadata_hook(
+            _mutate_map_initial_value_target, &mutation, _restore_map_initial_value_target);
+        set_native_module_failures(true);
+        int result = _load_native_program_for_negative_test("map_in_map_initializer_um.dll");
+        set_native_module_failures(false);
+
+        REQUIRE(mutation.applied);
+        REQUIRE(result == -EINVAL);
+    }
+
+    const char* error_message = nullptr;
+    bpf_object_ptr object;
+    fd_t program_fd;
+    REQUIRE(
+        ebpf_program_load(
+            "map_in_map_initializer_um.dll",
+            BPF_PROG_TYPE_SAMPLE,
+            EBPF_EXECUTION_NATIVE,
+            &object,
+            &program_fd,
+            &error_message) == 0);
+    REQUIRE(error_message == nullptr);
+
+    bpf_map* outer_map = bpf_object__find_map_by_name(object.get(), "outer_map");
+    bpf_map* inner_map = bpf_object__find_map_by_name(object.get(), "inner_map");
+    REQUIRE(outer_map != nullptr);
+    REQUIRE(inner_map != nullptr);
+
+    uint32_t key = 0;
+    ebpf_id_t initialized_inner_map_id = 0;
+    REQUIRE(bpf_map_lookup_elem(bpf_map__fd(outer_map), &key, &initialized_inner_map_id) == 0);
+
+    bpf_map_info inner_map_info = {};
+    uint32_t inner_map_info_size = sizeof(inner_map_info);
+    REQUIRE(bpf_obj_get_info_by_fd(bpf_map__fd(inner_map), &inner_map_info, &inner_map_info_size) == 0);
+    REQUIRE(initialized_inner_map_id == inner_map_info.id);
+}
+
 void
 global_variable_and_map_test(ebpf_execution_type_t execution_type)
 {
@@ -1357,22 +1313,104 @@ global_variable_and_map_test(ebpf_execution_type_t execution_type)
     bpf_object__close(unique_object.release());
 }
 
+static void
+_sample_tailcall_test(ebpf_execution_type_t execution_type)
+{
+    _test_helper_end_to_end test_helper;
+    test_helper.initialize();
+
+    single_instance_hook_t hook(EBPF_PROGRAM_TYPE_SAMPLE, EBPF_ATTACH_TYPE_SAMPLE);
+    REQUIRE(hook.initialize() == EBPF_SUCCESS);
+    program_info_provider_t sample_program_info;
+    REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_SAMPLE) == EBPF_SUCCESS);
+
+    const char* file_name =
+        (execution_type == EBPF_EXECUTION_NATIVE ? "tail_call_multiple_um.dll" : "tail_call_multiple.o");
+    struct bpf_object* object = bpf_object__open(file_name);
+    REQUIRE(object != nullptr);
+    REQUIRE(bpf_object__load(object) == 0);
+
+    // Find all three programs in the tail call chain: caller -> callee0 -> callee1.
+    struct bpf_program* caller = bpf_object__find_program_by_name(object, "caller");
+    REQUIRE(caller != nullptr);
+    fd_t caller_fd = bpf_program__fd(caller);
+    REQUIRE(caller_fd > 0);
+
+    struct bpf_program* callee0 = bpf_object__find_program_by_name(object, "callee0");
+    REQUIRE(callee0 != nullptr);
+    fd_t callee0_fd = bpf_program__fd(callee0);
+    REQUIRE(callee0_fd > 0);
+
+    struct bpf_program* callee1 = bpf_object__find_program_by_name(object, "callee1");
+    REQUIRE(callee1 != nullptr);
+    fd_t callee1_fd = bpf_program__fd(callee1);
+    REQUIRE(callee1_fd > 0);
+
+    fd_t prog_map_fd = bpf_object__find_map_fd_by_name(object, "map");
+    REQUIRE(prog_map_fd > 0);
+
+    // Wire the tail call chain: caller tail-calls index 0 (callee0), callee0 tail-calls index 9 (callee1).
+    uint32_t index = 0;
+    REQUIRE(bpf_map_update_elem(prog_map_fd, &index, &callee0_fd, 0) == 0);
+    index = 9;
+    REQUIRE(bpf_map_update_elem(prog_map_fd, &index, &callee1_fd, 0) == 0);
+
+    // Verify stored program IDs can be retrieved and are valid.
+    ebpf_id_t prog_id;
+    REQUIRE(bpf_map_lookup_elem(prog_map_fd, &index, &prog_id) == 0);
+    fd_t retrieved_fd = bpf_prog_get_fd_by_id(prog_id);
+    REQUIRE(retrieved_fd > 0);
+    Platform::_close(retrieved_fd);
+
+    index = 0;
+    REQUIRE(bpf_map_lookup_elem(prog_map_fd, &index, &prog_id) == 0);
+    retrieved_fd = bpf_prog_get_fd_by_id(prog_id);
+    REQUIRE(retrieved_fd > 0);
+    Platform::_close(retrieved_fd);
+
+    // Attach the caller and fire the hook.
+    bpf_link_ptr link;
+    REQUIRE(hook.attach_link(caller_fd, nullptr, 0, &link) == EBPF_SUCCESS);
+
+    INITIALIZE_SAMPLE_CONTEXT
+    uint32_t hook_result = 0;
+    REQUIRE(hook.fire(ctx, &hook_result) == EBPF_SUCCESS);
+    // callee1 (end of chain) returns 3.
+    REQUIRE(hook_result == 3);
+
+    // Fire again to verify the tail call chain is stable across invocations.
+    hook_result = 0;
+    REQUIRE(hook.fire(ctx, &hook_result) == EBPF_SUCCESS);
+    REQUIRE(hook_result == 3);
+
+    // Remove callee1 from the prog array. Now callee0's tail call to index 9 will fail,
+    // so callee0 should return its fall-through value (2).
+    index = 9;
+    REQUIRE(bpf_map_update_elem(prog_map_fd, &index, &ebpf_fd_invalid, 0) == 0);
+    hook_result = 0;
+    REQUIRE(hook.fire(ctx, &hook_result) == EBPF_SUCCESS);
+    REQUIRE(hook_result == 2);
+
+    // Remove callee0 from the prog array. Now caller's tail call to index 0 will fail,
+    // so caller should return its fall-through value (1).
+    index = 0;
+    REQUIRE(bpf_map_update_elem(prog_map_fd, &index, &ebpf_fd_invalid, 0) == 0);
+    hook_result = 0;
+    REQUIRE(hook.fire(ctx, &hook_result) == EBPF_SUCCESS);
+    REQUIRE(hook_result == 1);
+
+    hook.detach_and_close_link(&link);
+
+    bpf_object__close(object);
+}
+
 DECLARE_ALL_TEST_CASES("droppacket", "[end_to_end]", droppacket_test);
 DECLARE_ALL_TEST_CASES("divide_by_zero", "[end_to_end]", divide_by_zero_test_um);
 DECLARE_NATIVE_TEST("map-annotation-collision", "[end_to_end]", map_annotation_collision_native_test);
 DECLARE_NATIVE_TEST("map-sequential-lookup-inline", "[end_to_end]", map_sequential_lookup_inline_test);
-DECLARE_ALL_TEST_CASES("bindmonitor", "[end_to_end]", bindmonitor_test);
-DECLARE_ALL_TEST_CASES("bindmonitor-bpf2bpf", "[end_to_end]", _bindmonitor_bpf2bpf_test);
 DECLARE_ALL_TEST_CASES("bpf2bpf-loop", "[end_to_end]", _bpf2bpf_loop_test);
 DECLARE_ALL_TEST_CASES("callgraph-bpf2bpf", "[end_to_end]", _callgraph_bpf2bpf_test);
 
-// Regression test: Verify that reloading a helper provider (triggering the
-// helper-address-change callback) works correctly for native programs that
-// contain sentinel helper entries (helper_id == 0).  Before the fix,
-// _ebpf_native_helper_address_changed compared address_count against
-// program_entry.helper_count (which includes sentinels), causing
-// EBPF_INVALID_ARGUMENT when the callback was invoked with only the actual
-// (non-sentinel) helper count.
 static void
 _callgraph_bpf2bpf_extension_reload_test(ebpf_execution_type_t execution_type)
 {
@@ -1381,7 +1419,6 @@ _callgraph_bpf2bpf_extension_reload_test(ebpf_execution_type_t execution_type)
 
     const char* file_name = "callgraph_bpf2bpf_um.dll";
 
-    // Only meaningful for native execution (sentinels are a native-module concept).
     REQUIRE(execution_type == EBPF_EXECUTION_NATIVE);
 
     bpf_object_ptr unique_object;
@@ -1392,10 +1429,10 @@ _callgraph_bpf2bpf_extension_reload_test(ebpf_execution_type_t execution_type)
 
     // Load the program with the extension loaded.
     {
-        single_instance_hook_t hook(EBPF_PROGRAM_TYPE_BIND, EBPF_ATTACH_TYPE_BIND);
+        single_instance_hook_t hook(EBPF_PROGRAM_TYPE_SAMPLE, EBPF_ATTACH_TYPE_SAMPLE);
         REQUIRE(hook.initialize() == EBPF_SUCCESS);
-        program_info_provider_t bind_program_info;
-        REQUIRE(bind_program_info.initialize(EBPF_PROGRAM_TYPE_BIND) == EBPF_SUCCESS);
+        program_info_provider_t sample_program_info;
+        REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_SAMPLE) == EBPF_SUCCESS);
 
         result = ebpf_program_load(
             file_name, BPF_PROG_TYPE_UNSPEC, execution_type, &unique_object, &program_fd, &error_message);
@@ -1406,47 +1443,45 @@ _callgraph_bpf2bpf_extension_reload_test(ebpf_execution_type_t execution_type)
         }
         REQUIRE(result == 0);
 
-        // Find entry_program2 — it has 3 sentinel + 1 real helper, making the
-        // count mismatch most visible.
+        // Find entry_program2 - it has sentinel + real helpers, making the
+        // count mismatch most visible after reload.
         struct bpf_program* prog = bpf_object__find_program_by_name(unique_object.get(), "entry_program2");
         REQUIRE(prog != nullptr);
         program_fd = bpf_program__fd(prog);
         REQUIRE(program_fd > 0);
 
-        uint32_t ifindex = 0;
-        REQUIRE(hook.attach_link(program_fd, &ifindex, sizeof(ifindex), &link) == EBPF_SUCCESS);
+        REQUIRE(hook.attach_link(program_fd, nullptr, 0, &link) == EBPF_SUCCESS);
 
-        // Program should run successfully.
-        std::function<ebpf_result_t(void*, uint32_t*)> invoke =
-            [&hook](_Inout_ void* context, _Out_ uint32_t* result) -> ebpf_result_t {
-            return hook.fire(context, result);
-        };
-        REQUIRE(emulate_bind(invoke, 2002, "callgraph_e2") == BIND_PERMIT_SOFT);
+        // Program should run successfully. entry_program2 returns RESULT_PERMIT (1).
+        INITIALIZE_SAMPLE_CONTEXT
+        uint32_t hook_result = 0;
+        REQUIRE(hook.fire(ctx, &hook_result) == EBPF_SUCCESS);
+        REQUIRE(hook_result == 1);
 
-        // Unload the extension (bind_program_info and hook will be destroyed).
+        // Unload the extension (sample_program_info and hook will be destroyed).
     }
 
-    // Reload the extension provider — this triggers _ebpf_native_helper_address_changed
+    // Reload the extension provider - this triggers _ebpf_native_helper_address_changed
     // for every loaded program. With sentinel helpers, the callback must correctly
-    // map the (smaller) address array back to the right helper_data[] slots.
+    // map the address array back to the right helper_data[] slots.
     {
-        single_instance_hook_t hook(EBPF_PROGRAM_TYPE_BIND, EBPF_ATTACH_TYPE_BIND);
+        single_instance_hook_t hook(EBPF_PROGRAM_TYPE_SAMPLE, EBPF_ATTACH_TYPE_SAMPLE);
         REQUIRE(hook.initialize() == EBPF_SUCCESS);
-        program_info_provider_t bind_program_info;
-        REQUIRE(bind_program_info.initialize(EBPF_PROGRAM_TYPE_BIND) == EBPF_SUCCESS);
+        program_info_provider_t sample_program_info;
+        REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_SAMPLE) == EBPF_SUCCESS);
 
-        // Re-attach and verify the program still works after the callback.
-        std::function<ebpf_result_t(void*, uint32_t*)> invoke =
-            [&hook](_Inout_ void* context, _Out_ uint32_t* result) -> ebpf_result_t {
-            return hook.fire(context, result);
-        };
-        REQUIRE(emulate_bind(invoke, 2002, "callgraph_e2") == BIND_PERMIT_SOFT);
+        // Re-fire and verify the program still works after the callback.
+        INITIALIZE_SAMPLE_CONTEXT
+        uint32_t hook_result = 0;
+        REQUIRE(hook.fire(ctx, &hook_result) == EBPF_SUCCESS);
+        REQUIRE(hook_result == 1);
     }
 }
 DECLARE_NATIVE_TEST("callgraph-bpf2bpf-extension-reload", "[end_to_end]", _callgraph_bpf2bpf_extension_reload_test);
 
-DECLARE_ALL_TEST_CASES("bindmonitor-tailcall", "[end_to_end]", bindmonitor_tailcall_test);
-DECLARE_ALL_TEST_CASES("bindmonitor-ringbuf", "[end_to_end]", bindmonitor_ring_buffer_test);
+DECLARE_ALL_TEST_CASES("sample-tailcall", "[end_to_end]", _sample_tailcall_test);
+
+DECLARE_ALL_TEST_CASES("sample-ringbuf", "[end_to_end]", sample_ring_buffer_test);
 DECLARE_ALL_TEST_CASES("negative_ring_buffer_test", "[end_to_end]", negative_ring_buffer_test);
 DECLARE_ALL_TEST_CASES("utility-helpers", "[end_to_end]", _utility_helper_functions_test);
 DECLARE_ALL_TEST_CASES("map", "[end_to_end]", map_test);
@@ -1687,10 +1722,12 @@ _map_pinning_test(ebpf_execution_type_t execution_type)
     bpf_object_ptr unique_object;
     fd_t program_fd;
 
-    program_info_provider_t bind_program_info;
-    REQUIRE(bind_program_info.initialize(EBPF_PROGRAM_TYPE_BIND) == EBPF_SUCCESS);
+    program_info_provider_t sample_program_info;
+    REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_SAMPLE) == EBPF_SUCCESS);
 
-    const char* file_name = (execution_type == EBPF_EXECUTION_NATIVE ? "bindmonitor_um.dll" : "bindmonitor.o");
+    const char* file_name =
+        (execution_type == EBPF_EXECUTION_NATIVE ? "test_sample_implicit_helpers_um.dll"
+                                                 : "test_sample_implicit_helpers.o");
     result =
         ebpf_program_load(file_name, BPF_PROG_TYPE_UNSPEC, execution_type, &unique_object, &program_fd, &error_message);
 
@@ -1700,39 +1737,39 @@ _map_pinning_test(ebpf_execution_type_t execution_type)
     }
     REQUIRE(result == 0);
 
-    single_instance_hook_t hook(EBPF_PROGRAM_TYPE_BIND, EBPF_ATTACH_TYPE_BIND);
+    single_instance_hook_t hook(EBPF_PROGRAM_TYPE_SAMPLE, EBPF_ATTACH_TYPE_SAMPLE);
     REQUIRE(hook.initialize() == EBPF_SUCCESS);
 
-    std::string process_maps_name = "bindmonitor/process_map";
-    std::string limit_maps_name = "bindmonitor/limits_map";
+    std::string test_map_pin_name = "sample/test_map";
+    std::string output_map_pin_name = "sample/output_map";
 
-    REQUIRE(bpf_object__find_map_by_name(unique_object.get(), "process_map") != nullptr);
-    REQUIRE(bpf_object__find_map_by_name(unique_object.get(), "limits_map") != nullptr);
+    REQUIRE(bpf_object__find_map_by_name(unique_object.get(), "test_map") != nullptr);
+    REQUIRE(bpf_object__find_map_by_name(unique_object.get(), "output_map") != nullptr);
     REQUIRE(
-        bpf_map__pin(bpf_object__find_map_by_name(unique_object.get(), "process_map"), process_maps_name.c_str()) ==
+        bpf_map__pin(bpf_object__find_map_by_name(unique_object.get(), "test_map"), test_map_pin_name.c_str()) ==
         EBPF_SUCCESS);
     REQUIRE(
-        bpf_map__pin(bpf_object__find_map_by_name(unique_object.get(), "limits_map"), limit_maps_name.c_str()) ==
+        bpf_map__pin(bpf_object__find_map_by_name(unique_object.get(), "output_map"), output_map_pin_name.c_str()) ==
         EBPF_SUCCESS);
 
-    fd_t fd = bpf_obj_get(process_maps_name.c_str());
+    fd_t fd = bpf_obj_get(test_map_pin_name.c_str());
     REQUIRE(fd != ebpf_fd_invalid);
     Platform::_close(fd);
 
-    fd = bpf_obj_get(limit_maps_name.c_str());
+    fd = bpf_obj_get(output_map_pin_name.c_str());
     REQUIRE(fd != ebpf_fd_invalid);
     Platform::_close(fd);
 
     REQUIRE(
-        bpf_map__unpin(bpf_object__find_map_by_name(unique_object.get(), "process_map"), process_maps_name.c_str()) ==
+        bpf_map__unpin(bpf_object__find_map_by_name(unique_object.get(), "test_map"), test_map_pin_name.c_str()) ==
         EBPF_SUCCESS);
     REQUIRE(
-        bpf_map__unpin(bpf_object__find_map_by_name(unique_object.get(), "limits_map"), limit_maps_name.c_str()) ==
+        bpf_map__unpin(bpf_object__find_map_by_name(unique_object.get(), "output_map"), output_map_pin_name.c_str()) ==
         EBPF_SUCCESS);
 
-    REQUIRE(bpf_obj_get(limit_maps_name.c_str()) == -ENOENT);
+    REQUIRE(bpf_obj_get(output_map_pin_name.c_str()) == -ENOENT);
 
-    REQUIRE(bpf_obj_get(process_maps_name.c_str()) == -ENOENT);
+    REQUIRE(bpf_obj_get(test_map_pin_name.c_str()) == -ENOENT);
 
     bpf_object__close(unique_object.release());
 }
@@ -2391,23 +2428,19 @@ _printk_test(ebpf_execution_type_t execution_type)
 {
     _test_helper_end_to_end test_helper;
     test_helper.initialize();
-    single_instance_hook_t hook(EBPF_PROGRAM_TYPE_BIND, EBPF_ATTACH_TYPE_BIND);
+    single_instance_hook_t hook(EBPF_PROGRAM_TYPE_SAMPLE, EBPF_ATTACH_TYPE_SAMPLE);
     REQUIRE(hook.initialize() == EBPF_SUCCESS);
-    program_info_provider_t bind_program_info;
-    REQUIRE(bind_program_info.initialize(EBPF_PROGRAM_TYPE_BIND) == EBPF_SUCCESS);
-    uint32_t ifindex = 0;
+    program_info_provider_t sample_program_info;
+    REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_SAMPLE) == EBPF_SUCCESS);
     const char* file_name = (execution_type == EBPF_EXECUTION_NATIVE ? "printk_um.dll" : "printk.o");
     program_load_attach_helper_t program_helper;
-    program_helper.initialize(file_name, BPF_PROG_TYPE_BIND, "func", execution_type, &ifindex, sizeof(ifindex), hook);
+    program_helper.initialize(file_name, BPF_PROG_TYPE_SAMPLE, "func", execution_type, nullptr, 0, hook);
 
-    // The current bind hook only works with IPv4, so compose a sample IPv4 context.
-    SOCKADDR_IN addr = {AF_INET};
-    addr.sin_port = htons(80);
-    INITIALIZE_BIND_CONTEXT
-    ctx->process_id = GetCurrentProcessId();
-    ctx->protocol = 2;
-    ctx->socket_address_length = sizeof(addr);
-    memcpy(&ctx->socket_address, &addr, ctx->socket_address_length);
+    INITIALIZE_SAMPLE_CONTEXT
+    ctx->uint32_data = 123;
+    ctx->uint16_data = 45;
+    ctx->helper_data_1 = 678;
+    ctx->helper_data_2 = GetCurrentProcessId();
 
     capture_helper_t capture;
     std::vector<std::string> output;
@@ -2422,14 +2455,16 @@ _printk_test(ebpf_execution_type_t execution_type)
         output = capture.buffer_to_printk_vector(capture.get_stdout_contents());
         REQUIRE(hook_fire_result == EBPF_SUCCESS);
     }
+    std::string pid = std::to_string(ctx->helper_data_2);
     std::vector<std::string> expected_output = {
         "Hello, world",
         "Hello, world",
-        "PID: " + std::to_string(ctx->process_id) + " using %u",
-        "PID: " + std::to_string(ctx->process_id) + " using %lu",
-        "PID: " + std::to_string(ctx->process_id) + " using %llu",
-        "PID: " + std::to_string(ctx->process_id) + " PROTO: 2",
-        "PID: " + std::to_string(ctx->process_id) + " PROTO: 2 ADDRLEN: 16",
+        "PID: " + pid + " using %u",
+        "PID: " + pid + " using %lu",
+        "PID: " + pid + " using %llu",
+        "DATA: " + std::to_string(ctx->uint32_data) + " VALUE: " + std::to_string(ctx->uint16_data),
+        "DATA: " + std::to_string(ctx->uint32_data) + " VALUE: " + std::to_string(ctx->uint16_data) +
+            " HELPER: " + std::to_string(ctx->helper_data_1),
         "100% done"};
     REQUIRE(output.size() == expected_output.size());
     size_t output_length = 0;
@@ -2499,12 +2534,10 @@ TEST_CASE("enumerate_and_query_programs-native", "[end_to_end]")
 
     program_info_provider_t sample_program_info;
     REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_SAMPLE) == EBPF_SUCCESS);
-    program_info_provider_t bind_program_info;
-    REQUIRE(bind_program_info.initialize(EBPF_PROGRAM_TYPE_BIND) == EBPF_SUCCESS);
 
-    // Two modules of different program types, so that the query results can be told apart.
-    const char* module_names[2] = {"test_sample_ebpf_um.dll", "bindmonitor_um.dll"};
-    const char* expected_section_names[2] = {"sample_ext", "bind"};
+    // Two different sample extension modules so that the query results can be told apart.
+    const char* module_names[2] = {"test_sample_ebpf_um.dll", "test_sample_implicit_helpers_um.dll"};
+    const char* expected_section_names[2] = {"sample_ext", "sample_ext"};
 
     for (int i = 0; i < 2; i++) {
         int result = ebpf_program_load(
@@ -3040,7 +3073,7 @@ _map_reuse_2_test(ebpf_execution_type_t execution_type)
     int inner_map_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, nullptr, sizeof(__u32), sizeof(__u32), 1, nullptr);
     REQUIRE(inner_map_fd > 0);
 
-    bpf_map_create_opts opts = {.inner_map_fd = (uint32_t)inner_map_fd};
+    bpf_map_create_opts opts = {.inner_map_fd = (uint32_t)inner_map_fd, .map_flags = BPF_F_NO_MAX_ENTRIES};
     int outer_map_fd = bpf_map_create(BPF_MAP_TYPE_HASH_OF_MAPS, nullptr, sizeof(__u32), sizeof(fd_t), 1, &opts);
     REQUIRE(outer_map_fd > 0);
 
@@ -3097,6 +3130,43 @@ _map_reuse_2_test(ebpf_execution_type_t execution_type)
 DECLARE_JIT_TEST_CASES("map_reuse_2", "[end_to_end]", _map_reuse_2_test);
 
 static void
+_map_reuse_map_flags_invalid_test(ebpf_execution_type_t execution_type)
+{
+    _test_helper_end_to_end test_helper;
+    test_helper.initialize();
+    program_info_provider_t sample_program_info;
+    REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_SAMPLE) == EBPF_SUCCESS);
+
+    int inner_map_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, nullptr, sizeof(__u32), sizeof(__u32), 1, nullptr);
+    REQUIRE(inner_map_fd > 0);
+
+    // The program's outer map has BPF_F_NO_MAX_ENTRIES, but this pinned map does not.
+    bpf_map_create_opts opts = {.inner_map_fd = (uint32_t)inner_map_fd};
+    int outer_map_fd = bpf_map_create(BPF_MAP_TYPE_HASH_OF_MAPS, nullptr, sizeof(__u32), sizeof(fd_t), 1, &opts);
+    REQUIRE(outer_map_fd > 0);
+    REQUIRE(bpf_obj_pin(outer_map_fd, "/ebpf/global/outer_map") == 0);
+
+    int port_map_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, nullptr, sizeof(__u32), sizeof(__u32), 1, nullptr);
+    REQUIRE(port_map_fd > 0);
+    REQUIRE(bpf_obj_pin(port_map_fd, "/ebpf/global/port_map") == 0);
+
+    bpf_object_ptr object;
+    fd_t program_fd;
+    const char* file_name = (execution_type == EBPF_EXECUTION_NATIVE ? "map_reuse_2_um.dll" : "map_reuse_2.o");
+    REQUIRE(
+        ebpf_program_load(file_name, BPF_PROG_TYPE_SAMPLE, execution_type, &object, &program_fd, nullptr) == -EINVAL);
+
+    Platform::_close(outer_map_fd);
+    Platform::_close(inner_map_fd);
+    Platform::_close(port_map_fd);
+
+    REQUIRE(ebpf_object_unpin("/ebpf/global/outer_map") == EBPF_SUCCESS);
+    REQUIRE(ebpf_object_unpin("/ebpf/global/port_map") == EBPF_SUCCESS);
+}
+
+DECLARE_JIT_TEST_CASES("map_reuse_map_flags_invalid", "[end_to_end][map_reuse]", _map_reuse_map_flags_invalid_test);
+
+static void
 _map_reuse_3_test(ebpf_execution_type_t execution_type)
 {
     _test_helper_end_to_end test_helper;
@@ -3110,7 +3180,7 @@ _map_reuse_3_test(ebpf_execution_type_t execution_type)
     int inner_map_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, nullptr, sizeof(__u32), sizeof(__u32), 1, nullptr);
     REQUIRE(inner_map_fd > 0);
 
-    bpf_map_create_opts opts = {.inner_map_fd = (uint32_t)inner_map_fd};
+    bpf_map_create_opts opts = {.inner_map_fd = (uint32_t)inner_map_fd, .map_flags = BPF_F_NO_MAX_ENTRIES};
     int outer_map_fd = bpf_map_create(BPF_MAP_TYPE_HASH_OF_MAPS, nullptr, sizeof(__u32), sizeof(fd_t), 1, &opts);
     REQUIRE(outer_map_fd > 0);
 
@@ -3540,6 +3610,10 @@ TEST_CASE("load_native_program_negative6", "[end-to-end]")
 
     set_native_module_failures(true);
 
+    // Re-authorize: the first load consumed the authorization entry, and this
+    // test is about the duplicate module id, not authorization.
+    REQUIRE(ebpf_authorize_native_module_wrapper(&provider_module_id, "test_sample_ebpf_um.dll") == EBPF_SUCCESS);
+
     // Load native module. It should fail.
     service_path2 = service_path2 + NATIVE_DRIVER_SERVICE_NAME_2;
     REQUIRE(
@@ -3549,6 +3623,110 @@ TEST_CASE("load_native_program_negative6", "[end-to-end]")
             module_handle2.get_handle_pointer(),
             &count_of_maps,
             &count_of_programs) == ERROR_OBJECT_ALREADY_EXISTS);
+}
+
+// From ebpf_native.h, which cannot be included here alongside the libbpf headers.
+extern "C" bool
+ebpf_native_authorization_entry_exists(_In_ const GUID* module_id);
+
+// Poll until the cleanup timer removes the authorization entry for module_id.
+// Returns false if the entry is still present after the timeout.
+static bool
+_wait_for_authorization_entry_removed(_In_ const GUID* module_id, std::chrono::seconds timeout)
+{
+    auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (ebpf_native_authorization_entry_exists(module_id)) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    return true;
+}
+
+// Verify that a module authorization is consumed by a successful load.
+// Regression test: the delete-on-attach used to key on a not-yet-assigned
+// field (always GUID_NULL), leaving the entry behind forever - which both
+// leaked pool and let a later same-id load ride a stale authorization.
+TEST_CASE("load_native_program_authorization_consumed", "[end-to-end]")
+{
+    _test_helper_end_to_end test_helper;
+    test_helper.initialize();
+
+    GUID provider_module_id;
+    SC_HANDLE service_handle = nullptr;
+    std::wstring service_path(SERVICE_PATH_PREFIX);
+    _test_handle_helper module_handle;
+    size_t count_of_maps = 0;
+    size_t count_of_programs = 0;
+    set_native_module_failures(true);
+
+    REQUIRE(UuidCreate(&provider_module_id) == RPC_S_OK);
+
+    _create_service_helper(
+        L"test_sample_ebpf_um.dll", NATIVE_DRIVER_SERVICE_NAME, &provider_module_id, &service_handle);
+
+    REQUIRE(ebpf_authorize_native_module_wrapper(&provider_module_id, "test_sample_ebpf_um.dll") == EBPF_SUCCESS);
+    REQUIRE(ebpf_native_authorization_entry_exists(&provider_module_id));
+
+    service_path = service_path + NATIVE_DRIVER_SERVICE_NAME;
+    REQUIRE(
+        test_ioctl_load_native_module(
+            service_path,
+            &provider_module_id,
+            module_handle.get_handle_pointer(),
+            &count_of_maps,
+            &count_of_programs) == ERROR_SUCCESS);
+
+    // The attach must have deleted the entry keyed on this module id.
+    REQUIRE(!ebpf_native_authorization_entry_exists(&provider_module_id));
+}
+
+// Verify that authorization entries added AFTER the cleanup timer has drained
+// the table still expire. Regression test: the cleanup callback used to leave
+// its scheduled flag set when it had nothing to reschedule, so the one-shot
+// timer was never re-armed and every later entry leaked for the lifetime of
+// the execution context.
+TEST_CASE("load_native_program_authorization_expires_after_drain", "[end-to-end]")
+{
+    _test_helper_end_to_end test_helper;
+    test_helper.initialize();
+
+    GUID provider_module_id;
+    SC_HANDLE service_handle = nullptr;
+    std::wstring service_path(SERVICE_PATH_PREFIX);
+    _test_handle_helper module_handle;
+    size_t count_of_maps = 0;
+    size_t count_of_programs = 0;
+    set_native_module_failures(true);
+
+    REQUIRE(UuidCreate(&provider_module_id) == RPC_S_OK);
+
+    _create_service_helper(
+        L"test_sample_ebpf_um.dll", NATIVE_DRIVER_SERVICE_NAME, &provider_module_id, &service_handle);
+
+    // First authorization arms the timer. Wait until a cleanup pass has actually
+    // removed it: that pass ran with the table lock held and left the table
+    // empty, so with no further rescheduling the timer is now idle.
+    REQUIRE(ebpf_authorize_native_module_wrapper(&provider_module_id, "test_sample_ebpf_um.dll") == EBPF_SUCCESS);
+    REQUIRE(ebpf_native_authorization_entry_exists(&provider_module_id));
+    REQUIRE(_wait_for_authorization_entry_removed(&provider_module_id, std::chrono::seconds(30)));
+
+    // Second authorization lands in a drained table with no timer pending; it
+    // only expires if the authorize path re-arms the timer.
+    REQUIRE(ebpf_authorize_native_module_wrapper(&provider_module_id, "test_sample_ebpf_um.dll") == EBPF_SUCCESS);
+    REQUIRE(ebpf_native_authorization_entry_exists(&provider_module_id));
+    REQUIRE(_wait_for_authorization_entry_removed(&provider_module_id, std::chrono::seconds(30)));
+
+    // The expired authorization must no longer permit a load.
+    service_path = service_path + NATIVE_DRIVER_SERVICE_NAME;
+    REQUIRE(
+        test_ioctl_load_native_module(
+            service_path,
+            &provider_module_id,
+            module_handle.get_handle_pointer(),
+            &count_of_maps,
+            &count_of_programs) != ERROR_SUCCESS);
 }
 
 // Verify that stale module entries are removed.
@@ -4054,10 +4232,10 @@ TEST_CASE("close_unload_test", "[close_cleanup]")
     bpf_link_ptr link;
     fd_t program_fd;
 
-    program_info_provider_t bind_program_info;
-    REQUIRE(bind_program_info.initialize(EBPF_PROGRAM_TYPE_BIND) == EBPF_SUCCESS);
+    program_info_provider_t sample_program_info;
+    REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_SAMPLE) == EBPF_SUCCESS);
 
-    const char* file_name = "bindmonitor_tailcall_um.dll";
+    const char* file_name = "tail_call_multiple_um.dll";
     result = ebpf_program_load(
         file_name, BPF_PROG_TYPE_UNSPEC, EBPF_EXECUTION_NATIVE, &unique_object, &program_fd, &error_message);
 
@@ -4068,17 +4246,17 @@ TEST_CASE("close_unload_test", "[close_cleanup]")
     REQUIRE(result == 0);
 
     // Set up tail calls.
-    struct bpf_program* callee0 = bpf_object__find_program_by_name(unique_object.get(), "BindMonitor_Callee0");
+    struct bpf_program* callee0 = bpf_object__find_program_by_name(unique_object.get(), "callee0");
     REQUIRE(callee0 != nullptr);
     fd_t callee0_fd = bpf_program__fd(callee0);
     REQUIRE(callee0_fd > 0);
 
-    struct bpf_program* callee1 = bpf_object__find_program_by_name(unique_object.get(), "BindMonitor_Callee1");
+    struct bpf_program* callee1 = bpf_object__find_program_by_name(unique_object.get(), "callee1");
     REQUIRE(callee1 != nullptr);
     fd_t callee1_fd = bpf_program__fd(callee1);
     REQUIRE(callee1_fd > 0);
 
-    fd_t prog_map_fd = bpf_object__find_map_fd_by_name(unique_object.get(), "prog_array_map");
+    fd_t prog_map_fd = bpf_object__find_map_fd_by_name(unique_object.get(), "map");
     REQUIRE(prog_map_fd > 0);
 
     uint32_t index = 0;
@@ -4086,7 +4264,7 @@ TEST_CASE("close_unload_test", "[close_cleanup]")
     index = 1;
     REQUIRE(bpf_map_update_elem(prog_map_fd, &index, &callee1_fd, 0) == 0);
 
-    single_instance_hook_t hook(EBPF_PROGRAM_TYPE_BIND, EBPF_ATTACH_TYPE_BIND);
+    single_instance_hook_t hook(EBPF_PROGRAM_TYPE_SAMPLE, EBPF_ATTACH_TYPE_SAMPLE);
     REQUIRE(hook.initialize() == EBPF_SUCCESS);
     uint32_t ifindex = 0;
     REQUIRE(hook.attach_link(program_fd, &ifindex, sizeof(ifindex), &link) == EBPF_SUCCESS);
@@ -4135,10 +4313,10 @@ TEST_CASE("multiple_map_insert", "[close_cleanup]")
     bpf_link_ptr link;
     fd_t program_fd;
 
-    program_info_provider_t bind_program_info;
-    REQUIRE(bind_program_info.initialize(EBPF_PROGRAM_TYPE_BIND) == EBPF_SUCCESS);
+    program_info_provider_t sample_program_info;
+    REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_SAMPLE) == EBPF_SUCCESS);
 
-    const char* file_name = "bindmonitor_tailcall_um.dll";
+    const char* file_name = "tail_call_multiple_um.dll";
     result = ebpf_program_load(
         file_name, BPF_PROG_TYPE_UNSPEC, EBPF_EXECUTION_NATIVE, &unique_object, &program_fd, &error_message);
 
@@ -4149,17 +4327,17 @@ TEST_CASE("multiple_map_insert", "[close_cleanup]")
     REQUIRE(result == 0);
 
     // Set up tail calls.
-    struct bpf_program* callee0 = bpf_object__find_program_by_name(unique_object.get(), "BindMonitor_Callee0");
+    struct bpf_program* callee0 = bpf_object__find_program_by_name(unique_object.get(), "callee0");
     REQUIRE(callee0 != nullptr);
     fd_t callee0_fd = bpf_program__fd(callee0);
     REQUIRE(callee0_fd > 0);
 
-    struct bpf_program* callee1 = bpf_object__find_program_by_name(unique_object.get(), "BindMonitor_Callee1");
+    struct bpf_program* callee1 = bpf_object__find_program_by_name(unique_object.get(), "callee1");
     REQUIRE(callee1 != nullptr);
     fd_t callee1_fd = bpf_program__fd(callee1);
     REQUIRE(callee1_fd > 0);
 
-    fd_t prog_map_fd = bpf_object__find_map_fd_by_name(unique_object.get(), "prog_array_map");
+    fd_t prog_map_fd = bpf_object__find_map_fd_by_name(unique_object.get(), "map");
     REQUIRE(prog_map_fd > 0);
 
     uint32_t index = 0;
@@ -4178,7 +4356,7 @@ TEST_CASE("multiple_map_insert", "[close_cleanup]")
     index = 7;
     REQUIRE(bpf_map_update_elem(prog_map_fd, &index, &callee1_fd, 0) == 0);
 
-    single_instance_hook_t hook(EBPF_PROGRAM_TYPE_BIND, EBPF_ATTACH_TYPE_BIND);
+    single_instance_hook_t hook(EBPF_PROGRAM_TYPE_SAMPLE, EBPF_ATTACH_TYPE_SAMPLE);
     REQUIRE(hook.initialize() == EBPF_SUCCESS);
     uint32_t ifindex = 0;
     REQUIRE(hook.attach_link(program_fd, &ifindex, sizeof(ifindex), &link) == EBPF_SUCCESS);
@@ -4201,8 +4379,9 @@ TEST_CASE("multiple_map_insert", "[close_cleanup]")
 }
 
 void
-test_no_limit_map_entries(ebpf_map_type_t type, bool max_entries_limited)
+test_map_entries_limit(ebpf_map_type_t type, bool no_max_entries)
 {
+    CAPTURE(type, no_max_entries);
     uint32_t max_entries = 2;
     fd_t inner_map_fd = ebpf_fd_invalid;
     fd_t map_fd = ebpf_fd_invalid;
@@ -4223,23 +4402,30 @@ test_no_limit_map_entries(ebpf_map_type_t type, bool max_entries_limited)
     } lpm_trie_key_t;
 
     lpm_trie_key_t trie_key = {0};
+    bpf_map_create_opts opts = {sizeof(opts)};
+    opts.map_flags = no_max_entries ? BPF_F_NO_MAX_ENTRIES : 0;
 
     if (IS_NESTED_MAP(type)) {
         // First create and pin the maps manually.
         inner_map_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, nullptr, sizeof(int32_t), sizeof(int32_t), 1, nullptr);
         REQUIRE(inner_map_fd > 0);
 
-        bpf_map_create_opts opts = {.inner_map_fd = (uint32_t)inner_map_fd};
+        opts.inner_map_fd = (uint32_t)inner_map_fd;
         key_size = sizeof(int32_t);
         value_size = sizeof(fd_t);
-        map_fd = bpf_map_create(BPF_MAP_TYPE_HASH_OF_MAPS, nullptr, key_size, value_size, 1, &opts);
+        map_fd = bpf_map_create(BPF_MAP_TYPE_HASH_OF_MAPS, nullptr, key_size, value_size, max_entries, &opts);
         REQUIRE(map_fd > 0);
     } else {
         key_size = IS_LPM_MAP(type) ? sizeof(lpm_trie_key_t) : sizeof(int32_t);
         value_size = sizeof(int32_t);
-        map_fd = bpf_map_create(type, nullptr, key_size, value_size, max_entries, nullptr);
+        map_fd = bpf_map_create(type, nullptr, key_size, value_size, max_entries, &opts);
         REQUIRE(map_fd > 0);
     }
+
+    bpf_map_info map_info{};
+    uint32_t map_info_size = sizeof(map_info);
+    REQUIRE(bpf_obj_get_info_by_fd(map_fd, &map_info, &map_info_size) == 0);
+    REQUIRE(map_info.map_flags == opts.map_flags);
 
     // Update value_size for percpu maps for read / update operations.
     if (IS_PERCPU_MAP(type)) {
@@ -4276,12 +4462,16 @@ test_no_limit_map_entries(ebpf_map_type_t type, bool max_entries_limited)
     }
 
     // In case of LRU_HASH, the insert will succeed, but the oldest entry will be removed.
-    int expected_error = (!max_entries_limited || IS_LRU_MAP(type)) ? 0 : -ENOSPC;
+    int expected_error = (no_max_entries || IS_LRU_MAP(type)) ? 0 : -ENOSPC;
     key = compute_key(&max_entries);
-    REQUIRE(bpf_map_update_elem(map_fd, key, value, 0) == (max_entries_limited ? expected_error : 0));
+    REQUIRE(bpf_map_update_elem(map_fd, key, value, 0) == expected_error);
+
+    std::vector<uint8_t> lookup_value(value_size);
+    int lookup_result = bpf_map_lookup_elem(map_fd, key, lookup_value.data());
+    REQUIRE((lookup_result == 0) == (expected_error == 0));
 
     // In case of LRU_HASH, check that the number of entries is still `max_entries`.
-    if (IS_LRU_MAP(type) && max_entries_limited) {
+    if (IS_LRU_MAP(type)) {
         uint32_t entries_count = 0;
         lpm_trie_key_t local_key = {0};
         void* old_key = nullptr;
@@ -4301,21 +4491,13 @@ TEST_CASE("test_map_entries_limit", "[end_to_end]")
     _test_helper_end_to_end test_helper;
     test_helper.initialize();
 
-    // The below hash table based map types do not have a limit on the number of entries.
-    // 1. BPF_MAP_TYPE_HASH
-    // 2. BPF_MAP_TYPE_PERCPU_HASH
-    // 3. BPF_MAP_TYPE_HASH_OF_MAPS
-    // 4. BPF_MAP_TYPE_LPM_TRIE
-    test_no_limit_map_entries(BPF_MAP_TYPE_HASH, false);
-    test_no_limit_map_entries(BPF_MAP_TYPE_PERCPU_HASH, false);
-    test_no_limit_map_entries(BPF_MAP_TYPE_HASH_OF_MAPS, false);
-    test_no_limit_map_entries(BPF_MAP_TYPE_LPM_TRIE, false);
+    for (auto type : {BPF_MAP_TYPE_HASH, BPF_MAP_TYPE_PERCPU_HASH, BPF_MAP_TYPE_HASH_OF_MAPS, BPF_MAP_TYPE_LPM_TRIE}) {
+        test_map_entries_limit(type, false);
+        test_map_entries_limit(type, true);
+    }
 
-    // The below hash table based map types have a limit on the number of entries.
-    // 1. BPF_MAP_TYPE_LRU_HASH
-    // 2. BPF_MAP_TYPE_LRU_PERCPU_HASH
-    test_no_limit_map_entries(BPF_MAP_TYPE_LRU_HASH, true);
-    test_no_limit_map_entries(BPF_MAP_TYPE_LRU_PERCPU_HASH, true);
+    test_map_entries_limit(BPF_MAP_TYPE_LRU_HASH, false);
+    test_map_entries_limit(BPF_MAP_TYPE_LRU_PERCPU_HASH, false);
 }
 
 static void
@@ -4421,75 +4603,6 @@ negative_perf_buffer_test(ebpf_execution_type_t execution_type)
     bpf_object__close(unique_object.release());
 }
 
-void
-bindmonitor_perf_buffer_test(ebpf_execution_type_t execution_type)
-{
-    _test_helper_end_to_end test_helper;
-    test_helper.initialize();
-
-    const char* error_message = nullptr;
-    int result;
-    bpf_object_ptr unique_object;
-    bpf_link_ptr link;
-    fd_t program_fd;
-    program_info_provider_t bind_program_info;
-
-    REQUIRE(bind_program_info.initialize(EBPF_PROGRAM_TYPE_BIND) == EBPF_SUCCESS);
-
-    const char* file_name =
-        (execution_type == EBPF_EXECUTION_NATIVE ? "bindmonitor_perf_event_array_um.dll"
-                                                 : "bindmonitor_perf_event_array.o");
-
-    // Load and attach a bind eBPF program that uses a perf buffer map to notify about bind operations.
-    result =
-        ebpf_program_load(file_name, BPF_PROG_TYPE_UNSPEC, execution_type, &unique_object, &program_fd, &error_message);
-
-    if (error_message) {
-        printf("ebpf_program_load failed with %s\n", error_message);
-        ebpf_free((void*)error_message);
-    }
-    REQUIRE(result == 0);
-
-    fd_t process_map_fd = bpf_object__find_map_fd_by_name(unique_object.get(), "process_map");
-    REQUIRE(process_map_fd > 0);
-
-    single_instance_hook_t hook(EBPF_PROGRAM_TYPE_BIND, EBPF_ATTACH_TYPE_BIND);
-    REQUIRE(hook.initialize() == EBPF_SUCCESS);
-    REQUIRE(hook.attach_link(program_fd, nullptr, 0, &link) == EBPF_SUCCESS);
-
-    // Create a list of fake app IDs and set it to event context.
-    std::string fake_app_ids_prefix = "fake_app";
-    std::vector<std::vector<char>> fake_app_ids;
-    for (int i = 0; i < PERF_BUFFER_TEST_EVENT_COUNT; i++) {
-        std::string temp = fake_app_ids_prefix + std::to_string(i);
-        std::vector<char> fake_app_id(temp.begin(), temp.end());
-        fake_app_ids.push_back(fake_app_id);
-    }
-
-    uint64_t fake_pid = 12345;
-    std::function<ebpf_result_t(void*, uint32_t*)> invoke =
-        [&hook](_Inout_ void* context, _Out_ uint32_t* result) -> ebpf_result_t { return hook.fire(context, result); };
-
-    // Test multiple subscriptions to the same perf buffer, to ensure that the perf buffer map will continue
-    // to provide notifications to the subscriber.
-    for (int i = 0; i < 3; i++) {
-        perf_buffer_api_test_helper(
-            process_map_fd,
-            fake_app_ids,
-            [&](int i) {
-                // Emulate bind operation.
-                std::vector<char> fake_app_id = fake_app_ids[i];
-                fake_app_id.push_back('\0');
-                REQUIRE(emulate_bind(invoke, fake_pid + i, fake_app_id.data()) == BIND_PERMIT_SOFT);
-            },
-            true);
-    }
-
-    hook.detach_and_close_link(&link);
-
-    bpf_object__close(unique_object.release());
-}
-
 static void
 test_sample_perf_buffer_test(ebpf_execution_type_t execution_type)
 {
@@ -4562,7 +4675,6 @@ test_sample_perf_buffer_test(ebpf_execution_type_t execution_type)
 }
 
 DECLARE_ALL_TEST_CASES("test-sample-perfbuffer", "[end_to_end]", test_sample_perf_buffer_test);
-DECLARE_ALL_TEST_CASES("bindmonitor-perfbuffer", "[end_to_end]", bindmonitor_perf_buffer_test);
 DECLARE_ALL_TEST_CASES("negative_perf_buffer_test", "[end_to_end]", negative_perf_buffer_test);
 
 TEST_CASE("signature_checking", "[end_to_end]")
@@ -4816,11 +4928,11 @@ _test_prog_array_map_user_reference(ebpf_execution_type_t execution_type)
     bpf_link_ptr link;
     fd_t program_fd;
 
-    program_info_provider_t bind_program_info;
-    REQUIRE(bind_program_info.initialize(EBPF_PROGRAM_TYPE_BIND) == EBPF_SUCCESS);
+    program_info_provider_t sample_program_info;
+    REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_SAMPLE) == EBPF_SUCCESS);
 
     const char* file_name =
-        (execution_type == EBPF_EXECUTION_NATIVE ? "bindmonitor_tailcall_um.dll" : "bindmonitor_tailcall.o");
+        (execution_type == EBPF_EXECUTION_NATIVE ? "tail_call_multiple_um.dll" : "tail_call_multiple.o");
     result =
         ebpf_program_load(file_name, BPF_PROG_TYPE_UNSPEC, execution_type, &unique_object, &program_fd, &error_message);
 
@@ -4836,13 +4948,13 @@ _test_prog_array_map_user_reference(ebpf_execution_type_t execution_type)
     REQUIRE(prog_array_map_fd > 0);
 
     // Get FDs for the three programs.
-    fd_t program0_fd = bpf_program__fd(bpf_object__find_program_by_name(unique_object.get(), "BindMonitor"));
+    fd_t program0_fd = bpf_program__fd(bpf_object__find_program_by_name(unique_object.get(), "caller"));
     REQUIRE(program0_fd > 0);
 
-    fd_t program1_fd = bpf_program__fd(bpf_object__find_program_by_name(unique_object.get(), "BindMonitor_Callee0"));
+    fd_t program1_fd = bpf_program__fd(bpf_object__find_program_by_name(unique_object.get(), "callee0"));
     REQUIRE(program1_fd > 0);
 
-    fd_t program2_fd = bpf_program__fd(bpf_object__find_program_by_name(unique_object.get(), "BindMonitor_Callee1"));
+    fd_t program2_fd = bpf_program__fd(bpf_object__find_program_by_name(unique_object.get(), "callee1"));
     REQUIRE(program2_fd > 0);
 
     // Insert the program FDs into the prog_array_map.
