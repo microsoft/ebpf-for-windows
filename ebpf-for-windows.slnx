@@ -652,6 +652,9 @@
       <BuildType Solution="MinSizeRel|*" Project="Release" />
       <BuildType Solution="RelWithDebInfo|*" Project="Release" />
       <Platform Solution="*|x86" Project="x64" />
+      <Build Solution="*|x86" Project="false" />
+      <Build Solution="Debug|x86" />
+      <Build Solution="FuzzerDebug|*" Project="false" />
     </Project>
     <Project Path="tests/stress/km/net_ebpf_stress_tests_km/net_ebpf_stress_tests_km.vcxproj" Id="4f082524-9496-44fa-8cba-4bc0bdc62568">
       <BuildType Solution="FuzzerDebug|*" Project="Debug" />
