@@ -110,7 +110,7 @@ jobs:
 
     steps:
       - name: Harden Runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab  # v2.24.0
         with:
           egress-policy: audit
 
@@ -304,7 +304,7 @@ jobs:
       - name: Cache EverParse package
         if: steps.skip_check.outputs.should_skip != 'true'
         continue-on-error: true
-        uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ runner.temp }}\nuget-packages\everparse
           key: ${{ runner.os }}-nuget-everparse-${{ hashFiles('libs/everparse.props') }}
@@ -312,7 +312,7 @@ jobs:
       - name: Cache WDK packages
         if: steps.skip_check.outputs.should_skip != 'true'
         continue-on-error: true
-        uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: |
             ${{ runner.temp }}\nuget-packages\microsoft.windows.sdk.cpp
