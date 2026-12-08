@@ -472,11 +472,11 @@ The identity metadata supports logon-session and administrator-based policy. Ric
 
 ### Payload access
 
-For each payload event, `data_start..data_end` exposes the first contiguous payload span without a helper call, and
-`data_length` reports the total logical payload length. `maximum_pull_length` reports the largest prefix that is not
-rejected solely by the configured linearization limit; other resource failures remain possible. The exposed span is
-valid only for the current invocation. A classifier calls `ebpf_flow_classify_pull_data()` only when it needs a longer
-prefix than the exposed span:
+For each payload event, `data_start..data_end` exposes a contiguous span beginning at the first payload byte without a
+helper call, and `data_length` reports the total logical payload length. `maximum_pull_length` is the largest `length`
+that can be passed to `ebpf_flow_classify_pull_data()` without returning `-E2BIG`; the call can still fail for another
+resource reason. The exposed span is valid only for the current invocation. A classifier can call
+`ebpf_flow_classify_pull_data()` to make a longer prefix directly accessible:
 
 ```c
 /**
@@ -513,7 +513,8 @@ uint8_t* data = context->data_start;
 uint8_t* data_end = context->data_end;
 
 if (data + HEADER_LENGTH > data_end) {
-    if (ebpf_flow_classify_pull_data(context, HEADER_LENGTH) < 0) {
+    if (HEADER_LENGTH > context->maximum_pull_length ||
+        ebpf_flow_classify_pull_data(context, HEADER_LENGTH) < 0) {
         return EBPF_FLOW_CLASSIFY_BLOCK;
     }
 
@@ -613,9 +614,9 @@ Connectionless grouping follows the WFP flow identifier and lifetime represented
 ### Concurrency and cleanup
 
 The extension does not hold a lock while an eBPF program runs. One payload indication invokes classifiers serially in
-attachment order, but WFP can concurrently invoke the same flow for the opposite direction or for separate datagrams.
-Programs synchronize mutable per-flow state stored in ordinary maps. TCP byte ranges remain ordered within each
-direction according to the WFP stream contract.
+attachment order, but WFP can concurrently invoke the same flow for the opposite direction or for separate datagrams,
+including datagrams in the same direction. Programs synchronize mutable per-flow state stored in ordinary maps. TCP
+byte ranges remain ordered within each direction according to the WFP stream contract.
 
 If any membership has `ALLOW_PEND`, the extension serializes payload indications for that flow across both directions.
 This ensures that only one classifier chain can enter the pending state.
@@ -677,10 +678,13 @@ currently planned. ICMP error-layer classification is not defined pending requir
 - one invocation receives one logical UDP datagram or ICMP/ICMPv6 message;
 - inbound and outbound offsets are normalized to one direction-independent payload contract;
 - UDP payload begins after the UDP header;
-- ICMP payload begins after the base ICMP/ICMPv6 header, with current type and code in invocation metadata;
+- ICMP payload begins after the common type, code, and checksum fields. Message-specific fields remain in the payload,
+  and current type and code are available in invocation metadata;
 - WFP provides the complete transport-layer message; the extension does not perform IP fragment reassembly.
 
-**Open question:** Whether ICMP payload should instead begin at the base ICMP/ICMPv6 header.
+Datagram actions retain whole-flow semantics. `NEED_MORE_DATA` permits the current datagram and keeps the classifier
+active; `ALLOW` finalizes that classifier for the flow; and `BLOCK` terminates the flow. There is no per-datagram drop
+action.
 
 When supported by the running Windows version, the datagram callout advertises USO/URO support. Offload is transparent
 to classifiers: they receive ordered logical datagrams, and membership changes apply between them. WFP receives one
@@ -729,14 +733,16 @@ datagrams while the decision is outstanding.
 If a logical datagram within an offloaded indication returns `PEND`, the extension retains the complete indication.
 Completion resumes at the pending datagram and processes the remaining datagrams in order.
 
-WFP prohibits cloning and reinjecting an inbound URO indication. Until a compatible retention mechanism is defined,
-returning `PEND` for inbound URO is treated as `BLOCK`.
+Datagram flows with an `ALLOW_PEND` membership must receive non-URO indications from the first payload so any datagram
+can be retained if a classifier returns `PEND`. Other datagram flows may preserve URO. How non-URO delivery and
+reinjection are implemented remains part of the separately specified pending design.
 
 ## Security and resource management
 
 - Only the current `sock_ops` context can authorize tracking its flow.
 - The fixed map key is the context-derived WFP flow ID.
-- Flow metadata and identity are extension-owned and read-only.
+- Flow metadata and identity are extension-owned. User mode can read copied values, but neither user mode nor eBPF
+  programs can modify them through standard map operations or the classifier context.
 - A flow-map handle grants metadata observation and classifier-attachment authority.
 - eBPF programs cannot use standard map CRUD on flow maps.
 - Link attachments retain their maps; every attachment retains its program and owns its memberships.
@@ -858,7 +864,7 @@ deletes it.
 - direction reporting and program-side filtering;
 - UDP payload boundaries and ICMP/ICMPv6 flow-creation metadata, current-message metadata, and payload boundaries;
 - USO/URO logical-datagram ordering, membership changes within a batch, and unchanged synchronous pass-through;
-- whole-indication `BLOCK` and `PEND`, and fail-closed inbound-URO `PEND`;
+- whole-indication `BLOCK` and `PEND`, and non-URO selection for pending-capable datagram flows;
 - self-injected datagram bypass and third-party datagram reinjection behavior;
 - upfront TCP pending-mode selection, synchronous verdicts on the out-of-band path, and notification only for `PEND`;
 - datagram transition on `PEND`, retention and ordering of later datagrams, timeout, quota, race, and cancellation;
