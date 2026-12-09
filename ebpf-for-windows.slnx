@@ -119,6 +119,8 @@
       <BuildDependency Project="scripts/setup_build/setup_build.vcxproj" />
       <BuildType Solution="FuzzerDebug|ARM64" Project="Debug" />
       <BuildType Solution="FuzzerDebug|x64" Project="Debug" />
+      <Build Solution="FuzzerDebug|ARM64" Project="false" />
+      <Build Solution="FuzzerDebug|x64" Project="false" />
       <BuildType Solution="MinSizeRel|ARM64" Project="Release" />
       <BuildType Solution="MinSizeRel|x64" Project="Release" />
       <BuildType Solution="MinSizeRel|x86" Project="FuzzerDebug" />
@@ -653,8 +655,8 @@
       <BuildType Solution="RelWithDebInfo|*" Project="Release" />
       <Platform Solution="*|x86" Project="x64" />
       <Build Solution="*|x86" Project="false" />
-      <Build Solution="Debug|x86" />
       <Build Solution="FuzzerDebug|*" Project="false" />
+      <Build Solution="Debug|x86" />
     </Project>
     <Project Path="tests/stress/km/net_ebpf_stress_tests_km/net_ebpf_stress_tests_km.vcxproj" Id="4f082524-9496-44fa-8cba-4bc0bdc62568">
       <BuildType Solution="FuzzerDebug|*" Project="Debug" />
@@ -664,6 +666,12 @@
       <Build Solution="*|x86" Project="false" />
       <Build Solution="Debug|x86" />
       <Build Solution="FuzzerDebug|*" Project="false" />
+      <Build Solution="FuzzerDebug|x86" />
+      <Build Solution="MinSizeRel|x86" />
+      <Build Solution="NativeOnlyDebug|x86" />
+      <Build Solution="NativeOnlyRelease|x86" />
+      <Build Solution="Release|x86" />
+      <Build Solution="RelWithDebInfo|x86" />
     </Project>
     <Project Path="tests/stress/restart_test_controller/ebpf_restart_test_controller.vcxproj" Id="e3f9a8b4-5678-4abc-9def-123456789abc">
       <BuildDependency Project="scripts/setup_build/setup_build.vcxproj" />

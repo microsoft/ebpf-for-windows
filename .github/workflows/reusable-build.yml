@@ -186,6 +186,39 @@ jobs:
             throw "Expected MSBuild major version ${{inputs.vs_version}} (Visual Studio ${{inputs.vs_version}}.0) but found $msbuildVersion."
           }
 
+      # VS 2026 runner images currently include SDK 26100, while wdk.props targets 28000.
+      - name: Install Windows SDK 10.0.28000.0
+        if: inputs.vs_version == '18' && steps.skip_check.outputs.should_skip != 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdkVersion = '10.0.28000.0'
+          $sdkDirectory = Join-Path "${env:ProgramFiles(x86)}\Windows Kits\10\Include" $sdkVersion
+          if (Test-Path $sdkDirectory) {
+            Write-Host "Windows SDK $sdkVersion already present at $sdkDirectory"
+            exit 0
+          }
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $installPath = & $vswhere -latest -version $env:VS_VERSION_RANGE -property installationPath
+          if (-not $installPath) { throw "Could not locate a Visual Studio $env:VS_VERSION installation ($env:VS_VERSION_RANGE) via vswhere." }
+
+          $component = 'Microsoft.VisualStudio.Component.Windows11SDK.28000'
+          $setup = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\setup.exe"
+          Write-Host "Installing component '$component'..."
+          $proc = Start-Process -FilePath $setup -Wait -PassThru -NoNewWindow -ArgumentList @(
+            'modify',
+            '--installPath', "`"$installPath`"",
+            '--add', $component,
+            '--quiet', '--norestart', '--nocache'
+          )
+          Write-Host "Installer exit code: $($proc.ExitCode)"
+          if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
+            throw "Visual Studio installer failed with exit code $($proc.ExitCode)."
+          }
+          if (-not (Test-Path $sdkDirectory)) {
+            throw "Windows SDK $sdkVersion was not installed at $sdkDirectory."
+          }
+
       # The hosted runner images do not always ship the Spectre-mitigated VC
       # runtime libraries for the installed MSVC toolset, which causes MSB8040
       # because the drivers in this solution require Spectre mitigation. Install
