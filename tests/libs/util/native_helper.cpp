@@ -14,7 +14,10 @@
 // We cannot use REQUIRE from a constructor.  Anything that can fail should be here in initialize().
 void
 _native_module_helper::initialize(
-    _In_z_ const char* file_name_prefix, ebpf_execution_type_t execution_type, bool is_main_thread)
+    _In_z_ const char* file_name_prefix,
+    ebpf_execution_type_t execution_type,
+    bool is_main_thread,
+    bool detach_existing_links)
 {
     GUID random_guid;
     char* guid_string = nullptr;
@@ -23,6 +26,22 @@ _native_module_helper::initialize(
 #else
     ebpf_execution_type_t system_default = ebpf_execution_type_t::EBPF_EXECUTION_ANY;
 #endif
+    if (detach_existing_links) {
+        // Clean up any previous state.
+        // Detach all bpf links.
+        uint32_t link_id;
+        while (bpf_link_get_next_id(0, &link_id) == 0) {
+            fd_t link_fd = bpf_link_get_fd_by_id(link_id);
+            if (link_fd < 0) {
+                break;
+            }
+            bpf_link_detach(link_fd);
+            if (link_fd >= 0) {
+                (void)ebpf_close_fd(link_fd);
+            }
+        }
+    }
+
     // Set _is_main_thread before any REQUIRE is invoked.
     _is_main_thread = is_main_thread;
 
