@@ -7,6 +7,10 @@
 
 #define NET_EBPF_EXT_STACK_EXPANSION_SIZE 1024 * 16
 
+_Requires_exclusive_lock_held_(provider_context->lock) static void _net_ebpf_ext_remove_filter_context_from_provider(
+    _In_ net_ebpf_extension_hook_provider_t* provider_context,
+    _In_ net_ebpf_extension_wfp_filter_context_t* filter_context);
+
 /**
  * @brief Initialize the hook client rundown state.
  *
@@ -46,7 +50,7 @@ IO_WORKITEM_ROUTINE _net_ebpf_extension_detach_client_completion;
 #endif
 
 /**
- * @brief IO work item routine callback that waits on client rundown to complete.
+ * @brief IO work item routine callback that removes the client and waits on client rundown to complete.
  *
  * @param[in] device_object IO Device object.
  * @param[in] context Pointer to work item context.
@@ -56,6 +60,8 @@ void
 _net_ebpf_extension_detach_client_completion(_In_ DEVICE_OBJECT* device_object, _In_opt_ void* context)
 {
     net_ebpf_extension_hook_client_t* hook_client = (net_ebpf_extension_hook_client_t*)context;
+    net_ebpf_extension_wfp_filter_context_t* filter_context;
+    net_ebpf_extension_hook_provider_t* provider_context;
     PIO_WORKITEM work_item;
 
     PAGED_CODE();
@@ -67,6 +73,20 @@ _net_ebpf_extension_detach_client_completion(_In_ DEVICE_OBJECT* device_object, 
     _Analysis_assume_(hook_client != NULL);
 
     work_item = hook_client->detach_work_item;
+    filter_context = (net_ebpf_extension_wfp_filter_context_t*)hook_client->provider_data;
+    provider_context = (net_ebpf_extension_hook_provider_t*)filter_context->provider_context;
+
+    // Acquire push lock to serialize attach / detach operations.
+    ACQUIRE_PUSH_LOCK_EXCLUSIVE(&provider_context->lock);
+
+    net_ebpf_ext_remove_client_context(filter_context, hook_client);
+
+    // The provider lock serializes changes to client_context_count across attach / detach operations.
+    if (filter_context->client_context_count == 0) {
+        _net_ebpf_ext_remove_filter_context_from_provider(provider_context, filter_context);
+    }
+
+    RELEASE_PUSH_LOCK_EXCLUSIVE(&provider_context->lock);
 
     // The NMR model is async, but the only Windows run-down protection API available is a blocking API, so the
     // following call will block until all using threads are complete. This should be fixed in the future.
@@ -372,8 +392,6 @@ _IRQL_requires_(PASSIVE_LEVEL)
 {
     EBPF_EXT_LOG_ENTRY();
 
-    // Stop invoking eBPF programs before removing the filters that reference this context.
-    net_ebpf_extension_wfp_filter_context_detach(filter_context);
     net_ebpf_extension_delete_wfp_filters(filter_context);
 
     // Release hook-specific resources (redirect handle, flow contexts).
@@ -638,9 +656,6 @@ _IRQL_requires_(PASSIVE_LEVEL) static NTSTATUS
     _net_ebpf_extension_hook_provider_detach_client(_In_ const void* provider_binding_context)
 {
     NTSTATUS status = STATUS_PENDING;
-    net_ebpf_extension_hook_provider_t* local_provider_context = NULL;
-    bool provider_lock_acquired = FALSE;
-    net_ebpf_extension_wfp_filter_context_t* filter_context = NULL;
 
     EBPF_EXT_LOG_ENTRY();
 
@@ -656,24 +671,7 @@ _IRQL_requires_(PASSIVE_LEVEL) static NTSTATUS
         goto Exit;
     }
 
-    filter_context = (net_ebpf_extension_wfp_filter_context_t*)local_client_context->provider_data;
-    local_provider_context = (net_ebpf_extension_hook_provider_t*)filter_context->provider_context;
-
-    // Acquire push lock to serialize attach / detach operations.
-    ACQUIRE_PUSH_LOCK_EXCLUSIVE(&local_provider_context->lock);
-    provider_lock_acquired = TRUE;
-
-    // Remove the client from the filter context.
-    net_ebpf_ext_remove_client_context(filter_context, local_client_context);
-
-    // If the filter context is empty, remove it from the list of filter contexts.
-    // Note that we can access client_context_count as we still have push lock acquired which serializes
-    // all attach/detach operations on this provider.
-    if (filter_context->client_context_count == 0) {
-        _net_ebpf_ext_remove_filter_context_from_provider(local_provider_context, filter_context);
-    }
-
-    // Queue a work item to delete the client context.
+    // Run cleanup on a worker so WFP filter-delete RPCs do not run on an alerted process-exit thread.
     IoQueueWorkItem(
         local_client_context->detach_work_item,
         _net_ebpf_extension_detach_client_completion,
@@ -681,11 +679,6 @@ _IRQL_requires_(PASSIVE_LEVEL) static NTSTATUS
         (void*)local_client_context);
 
 Exit:
-    if (local_provider_context) {
-        if (provider_lock_acquired) {
-            RELEASE_PUSH_LOCK_EXCLUSIVE(&local_provider_context->lock);
-        }
-    }
     EBPF_EXT_RETURN_NTSTATUS(status);
 }
 
