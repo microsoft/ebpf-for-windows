@@ -6,8 +6,8 @@ This project brings eBPF (extended Berkeley Packet Filter) to Windows, enabling 
 
 | Task | Command |
 |------|---------|
-| Build | `msbuild /m /p:Configuration=Debug /p:Platform=x64 ebpf-for-windows.sln` |
-| Build (native only) | `msbuild /m /p:Configuration=NativeOnlyDebug /p:Platform=x64 ebpf-for-windows.sln` |
+| Build | `msbuild /m /p:Configuration=Debug /p:Platform=x64 ebpf-for-windows.slnx` |
+| Build (native only) | `msbuild /m /p:Configuration=NativeOnlyDebug /p:Platform=x64 ebpf-for-windows.slnx` |
 | Format code | `./scripts/format-code --staged` |
 | Run unit tests | `unit_tests.exe` (from `x64\Debug`) |
 | Run single test | `unit_tests.exe "test name"` |

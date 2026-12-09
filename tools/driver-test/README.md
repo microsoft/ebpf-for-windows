@@ -8,7 +8,7 @@ fuzzers, and developer tools that make up the rest of the solution.
 ## Usage
 
 ```cmd
-msbuild ebpf-for-windows.sln /t:tools\driver-test /p:Configuration=NativeOnlyRelease /p:Platform=x64
+msbuild ebpf-for-windows.slnx /t:tools\driver-test /p:Configuration=NativeOnlyRelease /p:Platform=x64
 ```
 
 Building this target compiles the referenced projects plus their transitive dependencies only.
@@ -67,5 +67,5 @@ This command cannot be run due to the error: The system cannot find the file spe
 
 When a driver test script starts invoking a new binary, add the producing project to
 `driver-test.vcxproj`, to the `driver-test` `ProjectDependencies` section of
-`ebpf-for-windows.sln`, and to the required-file list in
+`ebpf-for-windows.slnx`, and to the required-file list in
 `scripts\check_driver_test_closure.ps1`.

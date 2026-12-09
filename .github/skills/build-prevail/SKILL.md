@@ -177,7 +177,7 @@ When you need to build the verifier as part of the main solution (e.g., to build
 
 ```powershell
 # From solution root
-msbuild ebpf-for-windows.sln /m /p:Configuration=Debug /p:Platform=x64 /t:"tools\bpf2c" /v:q /nologo
+msbuild ebpf-for-windows.slnx /m /p:Configuration=Debug /p:Platform=x64 /t:"tools\bpf2c" /v:q /nologo
 ```
 
 The MSBuild target for the verifier library is `libs\user\prevail` (for Debug/Release configs).
