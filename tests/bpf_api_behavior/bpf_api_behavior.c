@@ -23,7 +23,7 @@ typedef struct behavior_test
 {
     const char* name;
     behavior_test_fn run;
-    int requires_map;
+    enum bpf_map_type map_type;
 } behavior_test_t;
 
 static int
@@ -114,19 +114,34 @@ next_key_null_key(int map_fd, uint32_t* key, uint32_t* value)
     return bpf_map_get_next_key(map_fd, NULL, value);
 }
 
+static int
+hash_update_noexist_existing_key(int map_fd, uint32_t* key, uint32_t* value)
+{
+    return bpf_map_update_elem(map_fd, key, value, BPF_NOEXIST);
+}
+
+static int
+hash_update_exist_missing_key(int map_fd, uint32_t* key, uint32_t* value)
+{
+    const uint32_t missing_key = *key + 1;
+    return bpf_map_update_elem(map_fd, &missing_key, value, BPF_EXIST);
+}
+
 static const behavior_test_t tests[] = {
-    {"lookup.invalid_fd", lookup_invalid_fd, 0},
-    {"update.invalid_fd", update_invalid_fd, 0},
-    {"delete.invalid_fd", delete_invalid_fd, 0},
-    {"next_key.invalid_fd", next_key_invalid_fd, 0},
-    {"lookup.null_key", lookup_null_key, 1},
-    {"lookup.null_value", lookup_null_value, 1},
-    {"update.null_key", update_null_key, 1},
-    {"update.null_value", update_null_value, 1},
-    {"update.invalid_flags", update_invalid_flags, 1},
-    {"delete.null_key", delete_null_key, 1},
-    {"next_key.null_output", next_key_null_output, 1},
-    {"next_key.null_key", next_key_null_key, 1},
+    {"hash.update.noexist_existing_key", hash_update_noexist_existing_key, BPF_MAP_TYPE_HASH},
+    {"hash.update.exist_missing_key", hash_update_exist_missing_key, BPF_MAP_TYPE_HASH},
+    {"lookup.invalid_fd", lookup_invalid_fd, BPF_MAP_TYPE_UNSPEC},
+    {"update.invalid_fd", update_invalid_fd, BPF_MAP_TYPE_UNSPEC},
+    {"delete.invalid_fd", delete_invalid_fd, BPF_MAP_TYPE_UNSPEC},
+    {"next_key.invalid_fd", next_key_invalid_fd, BPF_MAP_TYPE_UNSPEC},
+    {"lookup.null_key", lookup_null_key, BPF_MAP_TYPE_ARRAY},
+    {"lookup.null_value", lookup_null_value, BPF_MAP_TYPE_ARRAY},
+    {"update.null_key", update_null_key, BPF_MAP_TYPE_ARRAY},
+    {"update.null_value", update_null_value, BPF_MAP_TYPE_ARRAY},
+    {"update.invalid_flags", update_invalid_flags, BPF_MAP_TYPE_ARRAY},
+    {"delete.null_key", delete_null_key, BPF_MAP_TYPE_ARRAY},
+    {"next_key.null_output", next_key_null_output, BPF_MAP_TYPE_ARRAY},
+    {"next_key.null_key", next_key_null_key, BPF_MAP_TYPE_ARRAY},
 };
 
 int
@@ -169,12 +184,24 @@ main(int argc, char** argv)
         return 2;
     }
 
-    if (test->requires_map) {
+    if (test->map_type != BPF_MAP_TYPE_UNSPEC) {
+        const uint32_t max_entries = test->map_type == BPF_MAP_TYPE_HASH ? 2 : 1;
         errno = 0;
         map_fd = bpf_map_create(
-            BPF_MAP_TYPE_ARRAY, "behavior_test", sizeof(key), sizeof(value), 1, NULL);
+            test->map_type, "behavior_test", sizeof(key), sizeof(value), max_entries, NULL);
         if (map_fd < 0) {
             printf("setup.map_create\t%d\t%d\n", map_fd, errno);
+            return 1;
+        }
+    }
+
+    if (test->map_type == BPF_MAP_TYPE_HASH) {
+        const uint32_t initial_value = 0;
+        errno = 0;
+        result = bpf_map_update_elem(map_fd, &key, &initial_value, BPF_ANY);
+        if (result != 0) {
+            printf("setup.map_seed\t%d\t%d\n", result, errno);
+            close(map_fd);
             return 1;
         }
     }
