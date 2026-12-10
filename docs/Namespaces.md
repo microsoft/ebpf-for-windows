@@ -150,6 +150,10 @@ select the same stable GUID to rediscover those pins.
 
 ## Acceptance Criteria
 
+The requirements above define the API contract. The following acceptance
+checks describe observable outcomes used to validate that contract; they do
+not add requirements.
+
 | ID | Criterion |
 |----|-----------|
 | AC1 | T1 selecting A cannot enumerate/open B objects by ID; T2 selecting B remains independent. Enumeration skips hidden entries and IDs remain globally unique. |
@@ -165,24 +169,39 @@ select the same stable GUID to rediscover those pins.
 | AC11 | Native loading and automatic pinned-map reuse use the selected namespace. Failure cleanup is limited to resources created by that load and preserves pre-existing pins. |
 | AC12 | After a complete unload and reload of `ebpfapi.dll`, with no outstanding SDK operations or callbacks, each thread starts in `GUID_NULL`. Surviving objects retain their namespace GUIDs. |
 
-### Validation coverage
-
-Validate the acceptance criteria with unit and real-driver tests, including
-failure cases and regressions.
-
-| Coverage | Focus |
-|----------|-------|
-| Unit tests | Per-thread selection, object ownership, ID/pin isolation, same-path pins in different namespaces, same-namespace acceptance and cross-namespace rejection for map-of-maps/program-array relationships, and failure handling. |
-| Real-driver tests | Independent threads and applications using different GUIDs, intentional sharing through the same GUID, management permissions, relationship restrictions, compartment/namespace independence, and existing handle validity after selection changes. |
-| Regression tests | Default-namespace behavior, native loading, local metadata queries, and existing handle-based asynchronous and buffer APIs. |
-
-Unit tests do not replace real-driver validation. Detailed scenarios and
-failure-injection cases remain in the separate implementation test plan.
 
 ## Design Details
 
 This section describes how the driver manages file contexts, tracks namespace
 selection, propagates it to the kernel, and applies it to IOCTL calls.
+
+### Control files vs. object files
+
+Control files hold the calling thread's selected namespace in their WDF
+context. Object files represent existing BPF maps, programs, or links through
+the object pointer stored in `FsContext2`.
+
+### Namespace state storage
+
+The selected namespace GUID is stored directly in the WDF file context in
+`ebpfcore.sys`:
+
+```c
+typedef struct _ebpf_file_context
+{
+    GUID namespace_id;
+} ebpf_file_context_t;
+```
+
+The namespace GUID is stored in the kernel file context associated with the
+calling thread's control handle. The SDK keeps that handle in thread-local
+storage and reuses it for subsequent operations.
+
+Namespace reads and updates use plain GUID copies, without a namespace-state
+lock. The SDK serializes these operations through each thread's synchronous
+handle. Application-managed control handles and direct IOCTL use are outside
+the supported SDK contract, including concurrent SET and capture on a shared
+control file.
 
 ### WDF file object configuration
 
@@ -194,18 +213,9 @@ object:
 WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, ebpf_file_context_t);
 WDF_FILEOBJECT_CONFIG_INIT(&config, _ebpf_driver_file_create,
                            _ebpf_driver_file_close, WDF_NO_EVENT_CALLBACK);
-config.FileObjectClass = WdfFileObjectWdfCannotUseFsContexts;
 ```
 
-`WdfFileObjectWdfCannotUseFsContexts` tells WDF not to store its framework
-pointer in the kernel `FILE_OBJECT`'s `FsContext` or `FsContext2` fields,
-leaving both available to the driver. This is compatible with ebpfcore's
-existing use of `FsContext2` to store a direct pointer to a BPF object:
-`ebpf_handle_create` calls `ZwCreateFile` on the device and stores the object
-in `file_object->FsContext2`. The namespace GUID is stored separately in the
-WDF context space configured above, not in either `FsContext` field.
-
-### File context creation (CreateFile)
+### Control-file context creation
 
 When user mode calls `CreateFile` on `\\.\EbpfIoDevice`:
 
@@ -215,7 +225,6 @@ When user mode calls `CreateFile` on `\\.\EbpfIoDevice`:
      (automatic — configured by WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE above)
 3. WDF calls EvtDeviceFileCreate (_ebpf_driver_file_create):
      → sets namespace_id to GUID_NULL
-     → sets initialized = true
      → completes the create request with STATUS_SUCCESS
 4. CreateFile returns a HANDLE to user mode
 ```
@@ -224,47 +233,8 @@ Each thread's synchronous device handle in `ebpfapi.dll` is a separate
 `CreateFile` call, so each gets its own `FILE_OBJECT` → `WDFFILEOBJECT` →
 `ebpf_file_context_t` → independent namespace GUID.
 
-The `initialized` flag records that file-context initialization completed.
-IOCTL dispatch checks it before using the namespace state. The state contains
-only a GUID and requires no lock initialization or destruction.
-
-### Control files vs. object files
-
-The same device has two kinds of file objects:
-
-| Kind | Opened by | `FsContext2` | Used for namespace selection |
-|------|-----------|-------------|------------------------------|
-| Control file | User-mode `CreateFile` for IOCTLs | NULL | Yes |
-| Object file | Kernel `ebpf_handle_create` for BPF objects | BPF object pointer | No |
-
-The IOCTL dispatch path checks `FsContext2 == NULL` to identify control files.
-WDF allocates file-context space for both kinds, but only control files use
-that state for namespace selection. Object files are handles to maps, programs,
-and links; their stored object reference is released on file close.
-
-### Namespace state storage
-
-The selected namespace GUID is stored only in `ebpfcore.sys`. Each control file
-object has a WDF file context containing an `ebpf_namespace_state_t`:
-
-```text
-ebpf_file_context_t
-├── ebpf_namespace_state_t
-│   └── namespace_id   (the GUID currently selected on this file)
-└── initialized
-```
-
-The namespace GUID is stored in the kernel file context associated with the
-calling thread's control handle. Subsequent operations reuse that handle.
-
-Namespace reads and updates use plain GUID copies, without a namespace-state
-lock. The SDK serializes these operations through each thread's synchronous
-handle. Concurrent namespace updates and GUID captures on a shared control
-file, including through duplicated handles, are unsupported.
-
-The control handle remains open across verifier-cache cleanup, ELF inspection,
-and failed SET/GET calls, preserving the kernel's selected namespace. It is
-closed during thread/API cleanup, not when the namespace changes.
+The namespace state contains only a GUID and requires no lock initialization
+or destruction.
 
 ### BPF object ownership and pin paths
 
@@ -285,24 +255,25 @@ pinned objects to survive the creator's exit.
 
 ### Updating a thread's namespace
 
+SET and GET use the existing `IOCTL_EBPF_CTL_METHOD_BUFFERED` control code.
+`EBPF_OPERATION_SET_NAMESPACE` and `EBPF_OPERATION_GET_NAMESPACE` are new
+operation IDs carried in `ebpf_operation_header_t.id`, not separate IOCTL
+control codes. The SET request also carries the GUID.
+
 The sequence for `ebpf_set_thread_namespace(&A)`:
 
-```text
-1.  User calls ebpf_set_thread_namespace(&A)
-2.  SDK obtains the calling thread's sync device handle
-      (opens one if needed — triggers file context creation above)
-3.  SDK sends SET_NAMESPACE IOCTL with GUID A through
-      that handle
-4.  Driver validates the request and checks caller access (SeAccessCheck)
-5.  Driver updates the file context's namespace_id to A
-6.  IOCTL succeeds
-7.  Returns EBPF_SUCCESS
-```
+1. The SDK obtains the calling thread's synchronous control handle, opening
+   one only if needed.
+2. The SDK sends `IOCTL_EBPF_CTL_METHOD_BUFFERED` with request operation
+   `EBPF_OPERATION_SET_NAMESPACE` and GUID A.
+3. The driver validates the request and checks caller access (`SeAccessCheck`).
+4. The driver updates the file context's `namespace_id` to A.
+5. The IOCTL completes successfully and the SDK returns `EBPF_SUCCESS`.
 
-SET_NAMESPACE is handled directly at the driver layer before the protocol
-handler framework, because the protocol handlers receive only a captured GUID
-snapshot (`ebpf_request_context_t`) with no write-back pointer to the file
-state. Only the driver has access to the file context.
+`EBPF_OPERATION_SET_NAMESPACE` is handled directly at the driver layer before
+the protocol handler framework, because protocol handlers receive only a
+captured GUID snapshot (`ebpf_request_context_t`) with no write-back pointer to
+the file state. Only the driver has access to the file context.
 
 If validation or the access check rejects SET, the kernel file GUID is unchanged.
 The SDK retains the existing handle; no user-mode GUID restoration is needed.
@@ -313,15 +284,10 @@ When the driver receives a synchronous IOCTL, it captures the file's current
 GUID into a stack-local `ebpf_request_context_t` before calling the protocol
 handler:
 
-```text
-IOCTL arrives
-  → driver retrieves WDF file object
-  → checks FsContext2 == NULL (control file, not object file)
-  → reads file_context->namespace_state.namespace_id
-      using ebpf_namespace_state_capture (a plain GUID copy)
-  → copies the GUID into a local ebpf_request_context_t
-  → passes that context to ebpf_core_invoke_protocol_handler
-```
+1. The driver retrieves the control file's WDF file object.
+2. The driver copies the file's selected GUID into a local
+   `ebpf_request_context_t`.
+3. The driver passes that context to `ebpf_core_invoke_protocol_handler`.
 
 `ebpf_request_context_t` contains only the captured `namespace_id` GUID. Each
 protocol handler receives this as a `const` pointer. Handlers that create
