@@ -32,6 +32,27 @@ Coding Conventions
 * **DON'T** use commented-out code, or code in an `#if 0` or equivalent.  Make sure all code is actually
   built.
 
+Control Device Handle Access
+----------------------------
+
+The control channel and eBPF object handles share one device. The control IOCTL,
+`IOCTL_EBPF_CTL_METHOD_BUFFERED`, requires both `FILE_READ_DATA` and `FILE_WRITE_DATA`.
+Synchronous and asynchronous control channels open the device with
+`GENERIC_READ | GENERIC_WRITE`. Object handles are opened with zero desired access:
+they support object references, duplication, close, and CRT file descriptors, but
+the Windows I/O manager rejects user-mode control IOCTLs on them before queue dispatch.
+`FsContext2` stores the object reference; it is not an authorization check.
+
+The access bits change the IOCTL value from `0x00122400` to `0x0012e400`. Deploy the
+driver and user-mode binaries together; older binaries using the previous code
+are not compatible, and the driver deliberately does not accept that code.
+This boundary applies to user-mode requests, not trusted kernel-mode callers.
+
+Kernel-backed coverage is in `api_test.exe "control_ioctl_handle_access,object_handle_ioctl_access"`.
+These tests exercise Windows access enforcement, object-handle CRT conversion,
+duplication, and pin/reopen behavior; user-mode driver simulation
+does not establish that the I/O manager enforces the access bits.
+
 Header Files
 ------------
 
