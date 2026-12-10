@@ -36,6 +36,8 @@ Tests in this category currently include:
 * net_ebpf_stress_tests_km.exe: This tests the network extension's resilience in multi-threaded stress scenarios.
 * ebpf_stress_tests_km.exe: This tests the eBPF core's resilience in multi-threaded stress scenarios.
 
+See [Network Extension Tests](NetworkExtensionTests.md) for network test details.
+
 ## Fuzz tests
 All APIs exposed to developers of apps, eBPF programs, or runtime extensions should be fuzz tested
 (see [Fuzzing](Fuzzing.md) for more details).  Like unit tests, fuzz tests generally do so
