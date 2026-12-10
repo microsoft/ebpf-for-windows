@@ -49,8 +49,7 @@ static void* _native_module_metadata_hook_context = nullptr;
 static std::mutex _control_files_mutex;
 struct test_control_file
 {
-    ebpf_namespace_state_t state;
-    test_control_file() { ebpf_namespace_state_initialize(&state); }
+    GUID namespace_id{};
 };
 static std::map<HANDLE, std::shared_ptr<test_control_file>> _control_files;
 static std::atomic<uintptr_t> _next_control_file{0x12345678};
@@ -585,7 +584,7 @@ GlueDeviceIoControl(
     local_output_buffer = (minimum_reply_size > 0) ? (*sharedBuffer).data() : nullptr;
 
     if (!async) {
-        ebpf_namespace_state_capture(&file->state, &context);
+        context.namespace_id = file->namespace_id;
 
         // Handle SET_NAMESPACE directly at the test layer.
         if (request_id == EBPF_OPERATION_SET_NAMESPACE) {
@@ -594,9 +593,8 @@ GlueDeviceIoControl(
                 result = EBPF_INVALID_ARGUMENT;
                 goto Fail;
             }
-            ebpf_namespace_state_set(
-                &file->state,
-                &reinterpret_cast<const ebpf_operation_set_namespace_request_t*>(local_input_buffer)->namespace_id);
+            file->namespace_id =
+                reinterpret_cast<const ebpf_operation_set_namespace_request_t*>(local_input_buffer)->namespace_id;
             return TRUE;
         }
     }

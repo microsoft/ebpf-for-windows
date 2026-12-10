@@ -1118,48 +1118,17 @@ TEST_CASE(
     REQUIRE(ebpf_object_unpin(reused_path.c_str()) == EBPF_SUCCESS);
 }
 
-TEST_CASE("thread namespace file state snapshots selection", "[namespace][thread_namespace]")
-{
-    ebpf_namespace_state_t state;
-    ebpf_namespace_state_initialize(&state);
-    ebpf_request_context_t captured{};
-    ebpf_namespace_state_capture(&state, &captured);
-    REQUIRE(captured.namespace_id == default_namespace);
-
-    SECTION("later SET and reset do not change captured requests")
-    {
-        ebpf_namespace_state_set(&state, &namespace_a);
-        ebpf_namespace_state_capture(&state, &captured);
-        ebpf_namespace_state_set(&state, &namespace_a);
-        ebpf_namespace_state_set(&state, &namespace_b);
-        ebpf_request_context_t after{};
-        ebpf_namespace_state_capture(&state, &after);
-        REQUIRE(captured.namespace_id == namespace_a);
-        REQUIRE(after.namespace_id == namespace_b);
-        ebpf_namespace_state_set(&state, &default_namespace);
-        ebpf_namespace_state_capture(&state, &after);
-        REQUIRE(after.namespace_id == default_namespace);
-        REQUIRE(captured.namespace_id == namespace_a);
-    }
-}
-
-TEST_CASE("thread namespace malformed protocol requests preserve file selection", "[namespace][thread_namespace]")
+TEST_CASE("thread namespace malformed protocol requests preserve request context", "[namespace][thread_namespace]")
 {
     namespace_fixture fixture;
-    ebpf_namespace_state_t state;
-    ebpf_namespace_state_initialize(&state);
-    ebpf_namespace_state_set(&state, &namespace_b);
-    ebpf_request_context_t scope{};
-    ebpf_namespace_state_capture(&state, &scope);
+    const ebpf_request_context_t scope{namespace_b};
     ebpf_operation_set_namespace_request_t request{{sizeof(request), EBPF_OPERATION_SET_NAMESPACE}, namespace_a};
     for (uint16_t size = 0; size < sizeof(request); ++size) {
         REQUIRE(
             ebpf_core_invoke_protocol_handler(
                 &scope, EBPF_OPERATION_SET_NAMESPACE, &request, size, nullptr, 0, nullptr, nullptr) ==
             EBPF_INVALID_ARGUMENT);
-        ebpf_request_context_t after{};
-        ebpf_namespace_state_capture(&state, &after);
-        REQUIRE(after.namespace_id == namespace_b);
+        REQUIRE(scope.namespace_id == namespace_b);
     }
     // SET_NAMESPACE via the core handler is not supported; it is handled at the driver layer.
     REQUIRE(

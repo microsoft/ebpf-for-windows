@@ -12,7 +12,6 @@
     <ClCompile Include="..\ebpf_epoch.c" />
     <ClCompile Include="..\ebpf_hash_table.c" />
     <ClCompile Include="..\ebpf_interlocked.c" />
-    <ClCompile Include="..\ebpf_namespace.c" />
     <ClCompile Include="..\ebpf_object.c">
       <PreprocessorDefinitions>EBPF_RUNTIME_TEST_INSTRUMENTATION;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>

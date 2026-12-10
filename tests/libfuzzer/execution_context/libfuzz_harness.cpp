@@ -494,11 +494,8 @@ fuzz_ioctl(std::vector<uint8_t>& random_buffer)
     const GUID* selected_namespace = selector == 1   ? &_namespace_fuzz_a
                                      : selector == 2 ? &_namespace_fuzz_b
                                                      : &_namespace_fuzz_default;
-    ebpf_namespace_state_t file_state;
-    ebpf_namespace_state_initialize(&file_state);
-    ebpf_namespace_state_set(&file_state, selected_namespace);
-    ebpf_request_context_t context = {};
-    ebpf_namespace_state_capture(&file_state, &context);
+    GUID file_namespace = *selected_namespace;
+    ebpf_request_context_t context = {file_namespace};
     bool async = false;
     bool privileged = false;
     std::vector<uint8_t> request;
@@ -580,9 +577,8 @@ fuzz_ioctl(std::vector<uint8_t>& random_buffer)
             header->length != sizeof(ebpf_operation_set_namespace_request_t) || reply_buffer_length != 0) {
             result = EBPF_INVALID_ARGUMENT;
         } else {
-            ebpf_namespace_state_set(
-                &file_state,
-                &reinterpret_cast<const ebpf_operation_set_namespace_request_t*>(random_buffer.data())->namespace_id);
+            file_namespace =
+                reinterpret_cast<const ebpf_operation_set_namespace_request_t*>(random_buffer.data())->namespace_id;
             result = EBPF_SUCCESS;
         }
     } else {
@@ -598,14 +594,12 @@ fuzz_ioctl(std::vector<uint8_t>& random_buffer)
             async ? &fuzz_async_completion : nullptr);
     }
 
-    ebpf_request_context_t after = {};
-    ebpf_namespace_state_capture(&file_state, &after);
     const GUID* expected_namespace = &context.namespace_id;
     if (operation_id == EBPF_OPERATION_SET_NAMESPACE && result == EBPF_SUCCESS) {
         expected_namespace =
             &reinterpret_cast<const ebpf_operation_set_namespace_request_t*>(random_buffer.data())->namespace_id;
     }
-    if (memcmp(&after.namespace_id, expected_namespace, sizeof(GUID)) != 0) {
+    if (memcmp(&file_namespace, expected_namespace, sizeof(GUID)) != 0) {
         // A rejected message must never change the file selection.
         std::abort();
     }

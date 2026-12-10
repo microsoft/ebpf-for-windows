@@ -62,8 +62,7 @@ DRIVER_INITIALIZE DriverEntry;
 
 typedef struct _ebpf_file_context
 {
-    ebpf_namespace_state_t namespace_state;
-    bool initialized;
+    GUID namespace_id;
 } ebpf_file_context_t;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(ebpf_file_context_t, _ebpf_driver_get_file_context)
@@ -698,7 +697,6 @@ _ebpf_driver_initialize_device(WDFDRIVER driver_handle, _Out_ WDFDEVICE* device)
     attributes.SynchronizationScope = WdfSynchronizationScopeNone;
     WDF_FILEOBJECT_CONFIG_INIT(
         &file_object_config, _ebpf_driver_file_create, _ebpf_driver_file_close, WDF_NO_EVENT_CALLBACK);
-    file_object_config.FileObjectClass = WdfFileObjectWdfCannotUseFsContexts;
     WdfDeviceInitSetFileObjectConfig(device_initialize, &file_object_config, &attributes);
 
     // WDF framework doesn't handle IRP_MJ_QUERY_VOLUME_INFORMATION so register a handler for this IRP.
@@ -823,8 +821,7 @@ _ebpf_driver_file_create(WDFDEVICE device, WDFREQUEST request, WDFFILEOBJECT fil
 {
     UNREFERENCED_PARAMETER(device);
     ebpf_file_context_t* context = _ebpf_driver_get_file_context(file);
-    ebpf_namespace_state_initialize(&context->namespace_state);
-    context->initialized = true;
+    memset(&context->namespace_id, 0, sizeof(context->namespace_id));
     WdfRequestComplete(request, STATUS_SUCCESS);
 }
 
@@ -833,10 +830,6 @@ _ebpf_driver_file_close(WDFFILEOBJECT wdf_file_object)
 {
     FILE_OBJECT* file_object = WdfFileObjectWdmGetFileObject(wdf_file_object);
     ebpf_core_close_context(file_object->FsContext2);
-    ebpf_file_context_t* context = _ebpf_driver_get_file_context(wdf_file_object);
-    if (context->initialized) {
-        context->initialized = false;
-    }
 }
 
 static void
@@ -958,8 +951,8 @@ _ebpf_driver_io_device_control(
 
                 if (file != NULL) {
                     ebpf_file_context_t* file_context = _ebpf_driver_get_file_context(file);
-                    if (file_context->initialized && WdfFileObjectWdmGetFileObject(file)->FsContext2 == NULL) {
-                        ebpf_namespace_state_capture(&file_context->namespace_state, &scope);
+                    if (WdfFileObjectWdmGetFileObject(file)->FsContext2 == NULL) {
+                        scope.namespace_id = file_context->namespace_id;
 
                         // Handle SET_NAMESPACE directly at the driver level.
                         if (user_request->id == EBPF_OPERATION_SET_NAMESPACE) {
@@ -969,9 +962,8 @@ _ebpf_driver_io_device_control(
                                 status = STATUS_INVALID_PARAMETER;
                                 goto Done;
                             }
-                            ebpf_namespace_state_set(
-                                &file_context->namespace_state,
-                                &((const ebpf_operation_set_namespace_request_t*)user_request)->namespace_id);
+                            file_context->namespace_id =
+                                ((const ebpf_operation_set_namespace_request_t*)user_request)->namespace_id;
                             status = STATUS_SUCCESS;
                             goto Done;
                         }
