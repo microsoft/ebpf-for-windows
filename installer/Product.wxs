@@ -36,6 +36,9 @@ SPDX-License-Identifier: MIT
 		<Property Id="INSTALLFOLDER" Secure="yes">
 			<RegistrySearch Id="FindInstallLocation" Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\[WIX_UPGRADE_DETECTED]" Name="InstallLocation" Type="raw" Win64="yes" />
 		</Property>
+		<Condition Message="eBPF installation, repair, and removal require Windows Installer rollback to be enabled.">
+			NOT RollbackDisabled
+		</Condition>
 		<Condition Message="eBPFCore is already installed. Run this installer with FORCE=1 to replace the existing eBPF services.">
 			Installed OR NOT EXISTING_EBPFCORE OR FORCE = "1"
 		</Condition>
