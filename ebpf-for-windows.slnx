@@ -711,7 +711,7 @@
       <Build Solution="FuzzerDebug|ARM64" Project="false" />
       <Build Solution="FuzzerDebug|x64" Project="false" />
     </Project>
-    <Project Path="tests/unit/test.vcxproj" Id="a4037e5d-b00c-4af1-9398-76b3ece95f62">
+    <Project Path="tests/unit/test.vcxproj" Id="a4037e5d-b00c-4af1-9398-76b3ece95f62" DisplayName="unit_tests">
       <BuildDependency Project="libs/service/service.vcxproj" />
       <BuildDependency Project="libs/ubpf/user/ubpf_user.vcxproj" />
       <BuildDependency Project="scripts/setup_build/setup_build.vcxproj" />
