@@ -10,24 +10,21 @@ With `FORCE=1` and an existing eBPFCore registration, the MSI:
 1. Saves the current configuration and running state of eBPFCore, NetEbpfExt, and eBPFSvc.
 2. Stops NetEbpfExt, eBPFSvc, and then eBPFCore.
 3. Records an existing backup name for each Windows binary, then removes each canonical name and creates its hard link directly to the new MSI binary.
-4. Saves the HKLM eBPF store, then populates HKLM, SYSTEM's HKCU, and the installing user's HKCU with the MSI's metadata.
+4. Saves the HKLM eBPF store, then populates HKLM with the MSI's metadata.
 5. Starts the drivers and requests startup of eBPFSvc without reconfiguring existing services.
 
 Forced installation assumes all three inbox services already exist with compatible configuration
 and canonical System32 binary paths; it does not validate or rewrite those settings.
 
-Forced installation exits with error if a `HKCU\Software\eBPF` key exisits for either the installing
-user or SYSTEM before installing files.
+The MSI leaves the installing user's `HKCU\Software\eBPF` untouched and allows existing HKCU stores.
+
 
 On final uninstall, the saved original service state, binary hard links, and HKLM store are used
-to restore the machine-wide eBPF stack to its pre-MSI state. HKCU has no backups: failed forced
-installation removes both newly created user stores, with SYSTEM cleanup after HKLM rollback, and successful final
-uninstall of a forced installation deletes both stores during commit. SYSTEM processes then fall
-back to the restored HKLM metadata. Ordinary uninstall instead runs the
-exporter's scoped cleanup as the uninstalling user before removing files, preserving unrelated
-extension metadata. The existing original-service backup identifies forced installations; no new
-ownership marker or HKCU snapshot is needed.
-Installation and uninstallation must run as the same user; there is no cross-user cleanup or ownership marker.
+to restore the machine-wide eBPF stack to its pre-MSI state. Ordinary uninstall instead runs the
+exporter's scoped cleanup against HKLM and SYSTEM's HKCU, preserving unrelated extension metadata.
+The existing original-service backup identifies forced installations. Other users' metadata,
+including extension entries added after installation, remains unchanged. No same-user requirement
+is imposed for registry cleanup because the MSI does not manage the installing user's HKCU.
 
 Known limitation: if eBPFSvc was running when uninstall began, Restart Manager may stop it before
 the rollback snapshot. If uninstall subsequently fails, rollback may leave eBPFSvc stopped rather than
@@ -75,10 +72,8 @@ flowchart TD
         BinaryBackup["Force_eBPF_binaries_backup"]
         Links["Force_eBPF_binaries_hardlink<br/>R: Force_eBPF_binaries_restore"]
         MachineBackup["Force_eBPF_store_backup_HKLM"]
-        ClearMachine["Clear_eBPF_store_HKLM<br/>R: Rollback_eBPF_store_SYSTEM [forced replacement]<br/>R: Force_eBPF_store_rollback_HKLM [forced replacement]<br/>R: Rollback_eBPF_store_HKCU [forced replacement]"]
+        ClearMachine["Clear_eBPF_store_HKLM<br/>R: Force_eBPF_store_rollback_HKLM [forced replacement]"]
         SetupMachine["Setup_eBPF_store_HKLM"]
-        ClearUser["Clear_eBPF_store_HKCU"]
-        SetupUser["Setup_eBPF_store_HKCU"]
         NetshDelete["eBPF_netsh_helper_uninstall_rollback"]
         NetshAdd["eBPF_netsh_helper_install"]
         CoreExists{"eBPFCore existed before install?"}
@@ -100,8 +95,7 @@ flowchart TD
         Forced -->|Yes| Backup --> NetStop --> SvcStop --> CoreStop
         CoreStop --> BinaryBackup --> Links --> MachineBackup --> ClearMachine
         Forced -->|No| ClearMachine
-        ClearMachine --> SetupMachine --> ClearUser --> SetupUser
-        SetupUser --> NetshDelete --> NetshAdd --> CoreExists
+        ClearMachine --> SetupMachine --> NetshDelete --> NetshAdd --> CoreExists
         CoreExists -->|No| CoreCreate --> CoreStart
         CoreExists -->|Yes: configuration preserved| CoreStart
         CoreStart --> NetExists
@@ -120,8 +114,8 @@ flowchart TD
 If normal work reports a fatal error, MSI runs the rollback work accumulated so far, using the
 original backups. No success-only install cleanup is needed: successful installation keeps those
 backups for uninstall.
-HKCU rollback removes the installing user's store and, after HKLM restoration, SYSTEM's store
-created by the failed forced installation. No SYSTEM-user registry backup is created.
+Rollback restores the machine store only; changes made by the exporter to SYSTEM's HKCU are not restored.
+Other users' HKCU stores remain untouched.
 
 ## 2. Uninstall execution flow
 
@@ -145,7 +139,6 @@ flowchart TD
         MachineRestore["Force_eBPF_store_restore_HKLM<br/>R: Force_eBPF_binaries_uninstall_rollback"]
         BinaryRestore["Force_eBPF_binaries_uninstall_restore"]
         ServiceRestore["Force_eBPF_services_uninstall_restore<br/>R: Force_eBPF_services_uninstall_stop_rollback"]
-        OrdinaryUserCleanup["Clear_eBPF_store_uninstall_HKCU [ordinary installation]"]
         Files["RemoveFiles"]
         Folders["RemoveFolders"]
         NormalSuccess["Normal uninstall succeeded"]
@@ -153,19 +146,17 @@ flowchart TD
         ServiceSnapshot --> MachineSnapshot --> Netsh
         Netsh --> ServiceRemove --> Components
         Components --> StandardStop --> Environment --> MachineRestore
-        MachineRestore --> BinaryRestore --> ServiceRestore --> OrdinaryUserCleanup --> Files
+        MachineRestore --> BinaryRestore --> ServiceRestore --> Files
         Files --> Folders --> NormalSuccess
     Prep --> ServiceSnapshot
 
     subgraph Commit["Success-only commit actions"]
-        UserCleanup["Force_eBPF_store_uninstall_commit_HKCU [forced installation]"]
-        SystemCleanup["Force_eBPF_store_uninstall_commit_SYSTEM [forced installation]"]
         ServiceCleanup["Force_eBPF_services_uninstall_commit"]
         Finished["InstallFinalize completes successfully"]
-        UserCleanup --> SystemCleanup --> ServiceCleanup --> Finished
+        ServiceCleanup --> Finished
     end
 
-    NormalSuccess --> UserCleanup
+    NormalSuccess --> ServiceCleanup
     Finished --> Query["eBPFCore_Driver_uninstall_flush"]
     Query --> Done["Uninstall sequence finishes"]
 ```
@@ -174,11 +165,9 @@ If normal uninstall work reports a fatal error, MSI follows recovery rather than
 cleanup path. Recovery is not expanded here; it restores the pre-uninstall state using the rollback work
 accumulated so far.
 
-For forced installations, the impersonated HKCU commit and non-impersonated SYSTEM-store commit
-run before backup cleanup, only after normal removal succeeds. They delete the two user stores
-directly, without creating or restoring backups. Failed uninstall retains SYSTEM's MSI metadata.
-Ordinary installations use scoped HKCU cleanup before
-`RemoveFiles`, while the exporter and helper are still installed.
+Successful uninstall commit removes machine backups and the retained cleanup script only.
+Ordinary uninstall clears known exporter metadata in SYSTEM's HKCU as well as HKLM.
+Forced uninstall and uninstall rollback restore only HKLM; other users' HKCU stores remain untouched.
 
 ## 3. Repair execution flow
 

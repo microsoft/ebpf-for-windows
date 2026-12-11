@@ -28,10 +28,6 @@ param(
         "RestoreStore",
         "RollbackRestoreStore",
         "CommitRestoreAll",
-        "RemoveUserStore",
-        "RemoveSystemStore",
-        "ClearStore",
-        "PopulateStore",
         "RestoreLinks",
         "RollbackRestoreLinks")]
     [string]$Action,
@@ -1506,9 +1502,6 @@ function Remove-BackupFileIfPresent
 # Saves the original service configuration, running state, and netsh helper registration before forced replacement.
 function Backup-Services
 {
-    if (Test-Path -LiteralPath "Registry::HKEY_USERS\S-1-5-18\Software\eBPF") {
-        throw "Cannot force-install: SYSTEM's HKCU\Software\eBPF already exists."
-    }
     $paths = Get-ServicePaths
     $existingFiles = @(Get-ChildItem -LiteralPath $StateRoot -Filter "ebpf-services.*" -Force)
     foreach ($name in $ServiceNames) {
@@ -1828,8 +1821,7 @@ function Commit-StoreRestore
     }
 }
 
-if (($Action -match "(Services|Store|Repair)$" -and
-        $Action -notin @("ClearStore", "PopulateStore", "RemoveUserStore", "RemoveSystemStore")) -or
+if ($Action -match "(Services|Store|Repair)$" -or
     $Action -eq "CommitRestoreAll" -or
     $Action -in @("BackupLinks", "Install", "Rollback", "RestoreLinks", "RollbackRestoreLinks")) {
     $StateRoot = [System.IO.Path]::GetFullPath($StateRoot)
@@ -1937,28 +1929,6 @@ switch ($Action) {
 
     "BackupStore" {
         Backup-Store
-    }
-
-    "RemoveUserStore" {
-        Remove-RegistryTreeIfPresent -RegistryPath "HKCU\Software\eBPF"
-    }
-
-    "RemoveSystemStore" {
-        Remove-RegistryTreeIfPresent -RegistryPath "HKU\S-1-5-18\Software\eBPF"
-    }
-
-    # Removes known MSI metadata without deleting unrelated extension records.
-    "ClearStore" {
-        Invoke-NativeCommand -FilePath (Join-Path $InstallRoot "export_program_info.exe") `
-            -ArgumentList @("--clear") -FailureMessage "Failed to clear the user eBPF store"
-    }
-
-    # Populates the calling user's eBPF registry store using the installed metadata exporter.
-    "PopulateStore" {
-        & (Join-Path $InstallRoot "export_program_info.exe")
-        if ($LASTEXITCODE -ne 0) {
-            throw "Failed to populate the user eBPF store (exit code $LASTEXITCODE)."
-        }
     }
 
     "RollbackStore" {
