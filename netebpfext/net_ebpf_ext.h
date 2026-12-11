@@ -217,18 +217,6 @@ net_ebpf_extension_wfp_filter_context_create(
     _Outptr_ net_ebpf_extension_wfp_filter_context_t** filter_context);
 
 /**
- * @brief This function marks a filter context as detaching. It sets context_deleting to TRUE so classify callbacks
- * will not invoke programs. The caller is responsible for deciding whether to release the initial reference (if all
- * WFP filters were successfully deleted) or transfer ownership to the provider's zombie list (if any filter delete
- * failed).
- *
- * @param[in,out] filter_context Pointer to filter_context to mark as detaching.
- *
- */
-void
-net_ebpf_extension_wfp_filter_context_detach(_Inout_ net_ebpf_extension_wfp_filter_context_t* filter_context);
-
-/**
  * @brief Checks whether all WFP filters in a filter context have been successfully deleted (all in DELETED state).
  *
  * @param[in] filter_context Pointer to filter_context to check.
@@ -313,9 +301,11 @@ _IRQL_requires_(PASSIVE_LEVEL) _Must_inspect_result_ ebpf_result_t net_ebpf_exte
 /**
  * @brief Deletes the WFP filters associated with a filter context.
  *
- * Marks each filter as deleting and calls @c FwpmFilterDeleteById; a successful delete releases the per-filter
+ * Sets context_deleting to TRUE so classify callbacks will not invoke programs, then marks each filter as deleting
+ * and calls @c FwpmFilterDeleteById; a successful delete releases the per-filter
  * reference through the synchronous WFP delete notification. A filter whose delete fails is left in the
  * @c NET_EBPF_EXT_WFP_FILTER_DELETE_FAILED state for the driver-unload sweep to recover.
+ * The caller remains responsible for releasing the initial reference or transferring it to the provider's zombie list.
  *
  * @param[in,out] filter_context The filter context whose WFP filters are being deleted.
  */
