@@ -1321,8 +1321,6 @@ TEST_CASE("map lookup IOCTL transport and object handle roles", "[ebpf_api][raw_
     request->header = {static_cast<uint16_t>(request_buffer.size()), EBPF_OPERATION_MAP_FIND_ELEMENT};
     memcpy(request->key, &key, sizeof(key));
     std::vector<uint8_t> reply_buffer(offsetof(ebpf_operation_map_find_element_reply_t, value) + expected.size());
-    constexpr DWORD ioctl = CTL_CODE(FILE_DEVICE_NETWORK, 0x900, METHOD_BUFFERED, FILE_ANY_ACCESS);
-
     for (HANDLE transport :
          {control.get(), reinterpret_cast<HANDLE>(map->map_handle), reinterpret_cast<HANDLE>(program->handle)}) {
         CAPTURE(transport, map->map_handle, program->handle);
@@ -1332,7 +1330,7 @@ TEST_CASE("map lookup IOCTL transport and object handle roles", "[ebpf_api][raw_
             DWORD returned = 0;
             BOOL success = DeviceIoControl(
                 transport,
-                ioctl,
+                IOCTL_EBPF_CTL_METHOD_BUFFERED,
                 request_buffer.data(),
                 static_cast<DWORD>(request_buffer.size()),
                 reply_buffer.data(),
@@ -1342,7 +1340,10 @@ TEST_CASE("map lookup IOCTL transport and object handle roles", "[ebpf_api][raw_
             DWORD error = success ? ERROR_SUCCESS : GetLastError();
             CAPTURE(valid_target, error, returned);
 
-            if (valid_target) {
+            if (transport != control.get()) {
+                REQUIRE_FALSE(success);
+                REQUIRE(error == ERROR_ACCESS_DENIED);
+            } else if (valid_target) {
                 REQUIRE(success);
                 REQUIRE(returned == reply_buffer.size());
                 const auto* reply =

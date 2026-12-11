@@ -3180,7 +3180,7 @@ _ebpf_core_protocol_delete_pinning_if_matches(
     return ebpf_core_delete_pinning_with_cookie(request->handle, &path, request->pin_cookie);
 }
 
-ebpf_result_t
+_Must_inspect_result_ ebpf_result_t
 ebpf_core_insert_pinning(
     _In_ const GUID* namespace_id, ebpf_handle_t handle, _In_ const cxplat_utf8_string_t* path, _Out_ uint64_t* cookie)
 {
@@ -3194,7 +3194,7 @@ ebpf_core_insert_pinning(
     return result;
 }
 
-ebpf_result_t
+_Must_inspect_result_ ebpf_result_t
 ebpf_core_delete_pinning_with_cookie(ebpf_handle_t handle, _In_ const cxplat_utf8_string_t* path, uint64_t cookie)
 {
     ebpf_core_object_t* object = NULL;

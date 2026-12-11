@@ -145,7 +145,7 @@ class namespace_control_file
     bool
     invoke(void* input, DWORD input_size, void* output, DWORD output_size)
     {
-        constexpr DWORD ioctl = CTL_CODE(FILE_DEVICE_NETWORK, 0x900, METHOD_BUFFERED, FILE_ANY_ACCESS);
+        constexpr DWORD ioctl = CTL_CODE(FILE_DEVICE_NETWORK, 0x900, METHOD_BUFFERED, FILE_READ_DATA | FILE_WRITE_DATA);
 #if defined(EBPF_NAMESPACE_UNIT_TEST)
         uint32_t returned = 0;
         return Platform::DeviceIoControl(handle, ioctl, input, input_size, output, output_size, &returned, nullptr);
@@ -170,30 +170,6 @@ class namespace_control_file
         REQUIRE(reply.header.length == sizeof(reply));
         REQUIRE(reply.header.id == EBPF_OPERATION_GET_NAMESPACE);
         return reply.namespace_id;
-    }
-    ebpf_handle_t
-    create_map_handle(const ebpf_map_definition_in_memory_t& definition)
-    {
-        std::vector<uint8_t> bytes(offsetof(ebpf_operation_create_map_request_t, data));
-        auto* request = reinterpret_cast<ebpf_operation_create_map_request_t*>(bytes.data());
-        request->header = {static_cast<uint16_t>(bytes.size()), EBPF_OPERATION_CREATE_MAP};
-        request->ebpf_map_definition = definition;
-        request->inner_map_handle = ebpf_handle_invalid;
-        ebpf_operation_create_map_reply_t reply{};
-        REQUIRE(invoke(request, static_cast<DWORD>(bytes.size()), &reply, sizeof(reply)));
-        return reply.handle;
-    }
-    uint32_t
-    query_map_id(ebpf_handle_t object)
-    {
-        ebpf_operation_get_object_info_request_t query{};
-        query.header = {sizeof(query), EBPF_OPERATION_GET_OBJECT_INFO};
-        query.handle = object;
-        std::vector<uint8_t> reply(offsetof(ebpf_operation_get_object_info_reply_t, info) + sizeof(bpf_map_info));
-        REQUIRE(invoke(&query, sizeof(query), reply.data(), static_cast<DWORD>(reply.size())));
-        bpf_map_info info{};
-        memcpy(&info, reply.data() + offsetof(ebpf_operation_get_object_info_reply_t, info), sizeof(info));
-        return info.id;
     }
     ebpf_handle_t handle;
 };
@@ -1330,20 +1306,4 @@ TEST_CASE(
     REQUIRE(bpf_map_get_fd_by_id(id) < 0);
 }
 
-TEST_CASE(
-    "thread namespace driver rejects namespace control on bound object files", "[namespace][thread_namespace][driver]")
-{
-    namespace_fixture fixture;
-    REQUIRE(ebpf_set_thread_namespace(&namespace_a) == EBPF_SUCCESS);
-    namespace_control_file control;
-    control.select(namespace_a);
-    auto handle = control.create_map_handle({BPF_MAP_TYPE_ARRAY, sizeof(uint32_t), sizeof(uint32_t), 1});
-    std::unique_ptr<void, decltype(&CloseHandle)> object(reinterpret_cast<HANDLE>(handle), CloseHandle);
-    ebpf_operation_set_namespace_request_t request{{sizeof(request), EBPF_OPERATION_SET_NAMESPACE}, namespace_b};
-    DWORD returned = 0;
-    constexpr DWORD ioctl = CTL_CODE(FILE_DEVICE_NETWORK, 0x900, METHOD_BUFFERED, FILE_ANY_ACCESS);
-    REQUIRE_FALSE(DeviceIoControl(object.get(), ioctl, &request, sizeof(request), nullptr, 0, &returned, nullptr));
-    REQUIRE(selected_namespace() == namespace_a);
-    REQUIRE(control.query_map_id(handle) != 0);
-}
 #endif

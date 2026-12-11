@@ -152,7 +152,7 @@ ebpf_pinning_table_free(ebpf_pinning_table_t* pinning_table)
     if (pinning_table->hash_table != NULL) {
         for (;;) {
             cxplat_utf8_string_t* key = NULL;
-            ebpf_scoped_pinning_entry_t** entry;
+            ebpf_scoped_pinning_entry_t** entry = NULL;
             ebpf_result_t result =
                 ebpf_hash_table_next_key_and_value(pinning_table->hash_table, NULL, (uint8_t*)&key, (uint8_t**)&entry);
             if (result == EBPF_NO_MORE_KEYS) {
@@ -261,7 +261,7 @@ ebpf_pinning_table_find(
         return result;
     }
     const cxplat_utf8_string_t* key_pointer = &key;
-    ebpf_scoped_pinning_entry_t** entry;
+    ebpf_scoped_pinning_entry_t** entry = NULL;
     ebpf_lock_state_t state = ebpf_lock_lock(&pinning_table->lock);
     result = ebpf_hash_table_find(pinning_table->hash_table, (const uint8_t*)&key_pointer, (uint8_t**)&entry);
     if (result == EBPF_SUCCESS) {
@@ -287,7 +287,7 @@ _ebpf_pinning_table_delete(
         return result;
     }
     const cxplat_utf8_string_t* key_pointer = &key;
-    ebpf_scoped_pinning_entry_t** entry;
+    ebpf_scoped_pinning_entry_t** entry = NULL;
     ebpf_scoped_pinning_entry_t* removed_entry = NULL;
     ebpf_lock_state_t state = ebpf_lock_lock(&pinning_table->lock);
     result = ebpf_hash_table_find(pinning_table->hash_table, (const uint8_t*)&key_pointer, (uint8_t**)&entry);
@@ -377,7 +377,7 @@ ebpf_pinning_table_enumerate_entries(
     ebpf_lock_state_t state = ebpf_lock_lock(&pinning_table->lock);
     cxplat_utf8_string_t* key = NULL;
     for (;;) {
-        ebpf_scoped_pinning_entry_t** entry;
+        ebpf_scoped_pinning_entry_t** entry = NULL;
         result = ebpf_hash_table_next_key_and_value(
             pinning_table->hash_table, key == NULL ? NULL : (const uint8_t*)&key, (uint8_t*)&key, (uint8_t**)&entry);
         if (result == EBPF_NO_MORE_KEYS) {
@@ -414,7 +414,7 @@ ebpf_pinning_table_enumerate_entries(
     memset(entries, 0, allocation_size);
     key = NULL;
     for (;;) {
-        ebpf_scoped_pinning_entry_t** entry;
+        ebpf_scoped_pinning_entry_t** entry = NULL;
         result = ebpf_hash_table_next_key_and_value(
             pinning_table->hash_table, key == NULL ? NULL : (const uint8_t*)&key, (uint8_t*)&key, (uint8_t**)&entry);
         if (result == EBPF_NO_MORE_KEYS) {
@@ -482,8 +482,8 @@ ebpf_pinning_table_get_next_path(
     const cxplat_utf8_string_t* key_pointer = &key;
     ebpf_pinning_filter_t filter = {.namespace_id = namespace_id, .object_type = *object_type};
     ebpf_lock_state_t state = ebpf_lock_lock(&pinning_table->lock);
-    cxplat_utf8_string_t* next_key;
-    ebpf_scoped_pinning_entry_t** entry;
+    cxplat_utf8_string_t* next_key = NULL;
+    ebpf_scoped_pinning_entry_t** entry = NULL;
     result = ebpf_hash_table_next_key_and_value_sorted(
         pinning_table->hash_table,
         (const uint8_t*)&key_pointer,
@@ -512,8 +512,10 @@ ebpf_pinning_entries_release(uint16_t entry_count, _In_opt_count_(entry_count) e
         return;
     }
     for (uint16_t index = 0; index < entry_count; index++) {
-        ebpf_free(pinning_entries[index].path.value);
-        EBPF_OBJECT_RELEASE_REFERENCE(pinning_entries[index].object);
+        ebpf_pinning_entry_t* entry = &pinning_entries[index];
+        ebpf_free(entry->path.value);
+        entry->path.value = NULL;
+        EBPF_OBJECT_RELEASE_REFERENCE(entry->object);
     }
     ebpf_free(pinning_entries);
 }

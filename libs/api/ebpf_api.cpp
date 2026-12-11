@@ -78,13 +78,13 @@ ebpf_api_namespace_guard::ebpf_api_namespace_guard() { begin_thread_namespace_op
 
 ebpf_api_namespace_guard::~ebpf_api_namespace_guard() noexcept { end_thread_namespace_operation(); }
 
-ebpf_result_t
+_Must_inspect_result_ ebpf_result_t
 ebpf_set_thread_namespace(_In_ const GUID* namespace_guid) noexcept
 {
     return set_thread_namespace(namespace_guid);
 }
 
-ebpf_result_t
+_Must_inspect_result_ ebpf_result_t
 ebpf_get_thread_namespace(_Out_ GUID* namespace_guid) noexcept
 {
     return get_thread_namespace(namespace_guid);

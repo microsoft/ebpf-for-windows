@@ -219,7 +219,7 @@ _Requires_lock_held_(module->lock) static void _ebpf_native_test_restore_state_l
     }
 }
 
-ebpf_result_t
+_Must_inspect_result_ ebpf_result_t
 ebpf_native_test_get_snapshot(_In_ const GUID* module_id, _Out_ ebpf_native_test_snapshot_t* snapshot)
 {
     ebpf_native_module_t** found = NULL;
@@ -243,7 +243,7 @@ ebpf_native_test_get_snapshot(_In_ const GUID* module_id, _Out_ ebpf_native_test
     return result;
 }
 
-ebpf_result_t
+_Must_inspect_result_ ebpf_result_t
 ebpf_native_test_override_state(_In_ const GUID* module_id, ebpf_native_test_transient_state_t override)
 {
     if (override != EBPF_NATIVE_TEST_TRANSIENT_UNLOADING && override != EBPF_NATIVE_TEST_TRANSIENT_DETACHING) {
@@ -276,7 +276,7 @@ ebpf_native_test_override_state(_In_ const GUID* module_id, ebpf_native_test_tra
     return result;
 }
 
-ebpf_result_t
+_Must_inspect_result_ ebpf_result_t
 ebpf_native_test_restore_state(_In_ const GUID* module_id)
 {
     ebpf_native_module_t** found = NULL;

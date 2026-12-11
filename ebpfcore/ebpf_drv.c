@@ -951,22 +951,20 @@ _ebpf_driver_io_device_control(
 
                 if (file != NULL) {
                     ebpf_file_context_t* file_context = _ebpf_driver_get_file_context(file);
-                    if (WdfFileObjectWdmGetFileObject(file)->FsContext2 == NULL) {
-                        scope.namespace_id = file_context->namespace_id;
+                    scope.namespace_id = file_context->namespace_id;
 
-                        // Handle SET_NAMESPACE directly at the driver level.
-                        if (user_request->id == EBPF_OPERATION_SET_NAMESPACE) {
-                            if (actual_input_length != sizeof(ebpf_operation_set_namespace_request_t) ||
-                                user_request->length != sizeof(ebpf_operation_set_namespace_request_t) ||
-                                output_buffer_length != 0) {
-                                status = STATUS_INVALID_PARAMETER;
-                                goto Done;
-                            }
-                            file_context->namespace_id =
-                                ((const ebpf_operation_set_namespace_request_t*)user_request)->namespace_id;
-                            status = STATUS_SUCCESS;
+                    // Handle SET_NAMESPACE directly at the driver level.
+                    if (user_request->id == EBPF_OPERATION_SET_NAMESPACE) {
+                        if (actual_input_length != sizeof(ebpf_operation_set_namespace_request_t) ||
+                            user_request->length != sizeof(ebpf_operation_set_namespace_request_t) ||
+                            output_buffer_length != 0) {
+                            status = STATUS_INVALID_PARAMETER;
                             goto Done;
                         }
+                        file_context->namespace_id =
+                            ((const ebpf_operation_set_namespace_request_t*)user_request)->namespace_id;
+                        status = STATUS_SUCCESS;
+                        goto Done;
                     }
                 }
 

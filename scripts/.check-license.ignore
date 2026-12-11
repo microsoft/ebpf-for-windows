@@ -18,6 +18,9 @@
 tools/netsh/resource.h
 ^libs/ioctl_spec/generated/
 
+# Data-only DLL dependency allowlists
+^scripts/check_binary_dependencies_.*\.txt$
+
 # Other Files
 LICENSE.txt
 Doxyfile
