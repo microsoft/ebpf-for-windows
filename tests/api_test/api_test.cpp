@@ -16,6 +16,7 @@
 #include "common_tests.h"
 #include "device_helper.hpp"
 #include "ebpf_core_structs.h"
+#include "ebpf_protocol.h"
 #include "ebpf_ring_buffer_record.h"
 #include "ebpf_shared_framework.h"
 #include "ebpf_store_helper.h"
@@ -38,6 +39,7 @@
 #include <lsalookup.h>
 #include <mstcpip.h>
 #include <mutex>
+#include <winioctl.h>
 #define _NTDEF_ // UNICODE_STRING is already defined
 
 #include <ntsecapi.h>
@@ -1286,6 +1288,75 @@ TEST_CASE("nomap_load_test", "[native_tests]")
         _native_helper.get_file_name().c_str(), BPF_PROG_TYPE_SAMPLE, "func", EBPF_EXECUTION_NATIVE, nullptr, 0, hook);
     auto object = _helper.get_object();
     REQUIRE(object != nullptr);
+}
+
+TEST_CASE("map lookup IOCTL transport and object handle roles", "[ebpf_api][raw_ioctl]")
+{
+    native_module_helper_t native_helper;
+    native_helper.initialize("test_sample_ebpf", EBPF_EXECUTION_NATIVE);
+    bpf_object* object = nullptr;
+    fd_t program_fd = ebpf_fd_invalid;
+    REQUIRE(
+        program_load_helper(
+            native_helper.get_file_name().c_str(), BPF_PROG_TYPE_SAMPLE, EBPF_EXECUTION_NATIVE, &object, &program_fd) ==
+        0);
+    std::unique_ptr<bpf_object, decltype(&bpf_object__close)> object_cleanup(object, bpf_object__close);
+
+    bpf_map* map = bpf_object__find_map_by_name(object, "test_map");
+    bpf_program* program = bpf_object__find_program_by_name(object, "test_program_entry");
+    REQUIRE(map != nullptr);
+    REQUIRE(program != nullptr);
+
+    uint32_t key = 0;
+    std::vector<uint8_t> expected(map->map_definition.value_size, 0xa5);
+    REQUIRE(bpf_map_update_elem(bpf_map__fd(map), &key, expected.data(), BPF_ANY) == 0);
+
+    std::unique_ptr<void, decltype(&CloseHandle)> control(
+        CreateFileW(EBPF_DEVICE_WIN32_NAME, GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr),
+        CloseHandle);
+    REQUIRE(control.get() != INVALID_HANDLE_VALUE);
+
+    std::vector<uint8_t> request_buffer(offsetof(ebpf_operation_map_find_element_request_t, key) + sizeof(key));
+    auto* request = reinterpret_cast<ebpf_operation_map_find_element_request_t*>(request_buffer.data());
+    request->header = {static_cast<uint16_t>(request_buffer.size()), EBPF_OPERATION_MAP_FIND_ELEMENT};
+    memcpy(request->key, &key, sizeof(key));
+    std::vector<uint8_t> reply_buffer(offsetof(ebpf_operation_map_find_element_reply_t, value) + expected.size());
+    for (HANDLE transport :
+         {control.get(), reinterpret_cast<HANDLE>(map->map_handle), reinterpret_cast<HANDLE>(program->handle)}) {
+        CAPTURE(transport, map->map_handle, program->handle);
+        for (bool valid_target : {true, false}) {
+            request->handle = valid_target ? map->map_handle : program->handle;
+            std::fill(reply_buffer.begin(), reply_buffer.end(), uint8_t{0});
+            DWORD returned = 0;
+            BOOL success = DeviceIoControl(
+                transport,
+                IOCTL_EBPF_CTL_METHOD_BUFFERED,
+                request_buffer.data(),
+                static_cast<DWORD>(request_buffer.size()),
+                reply_buffer.data(),
+                static_cast<DWORD>(reply_buffer.size()),
+                &returned,
+                nullptr);
+            DWORD error = success ? ERROR_SUCCESS : GetLastError();
+            CAPTURE(valid_target, error, returned);
+
+            if (transport != control.get()) {
+                REQUIRE_FALSE(success);
+                REQUIRE(error == ERROR_ACCESS_DENIED);
+            } else if (valid_target) {
+                REQUIRE(success);
+                REQUIRE(returned == reply_buffer.size());
+                const auto* reply =
+                    reinterpret_cast<const ebpf_operation_map_find_element_reply_t*>(reply_buffer.data());
+                REQUIRE(reply->header.id == EBPF_OPERATION_MAP_FIND_ELEMENT);
+                REQUIRE(reply->header.length == reply_buffer.size());
+                REQUIRE(memcmp(reply->value, expected.data(), expected.size()) == 0);
+            } else {
+                REQUIRE_FALSE(success);
+                REQUIRE(error == ERROR_INVALID_FUNCTION);
+            }
+        }
+    }
 }
 
 TEST_CASE("ioctl_stress", "[stress]")
