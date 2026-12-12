@@ -24,7 +24,7 @@ native code) with bpf2c. On verification failure, diagnose using the PREVAIL ref
   `packages\llvm.tools\clang.exe`, `"$env:ProgramFiles\LLVM\bin\clang.exe"`,
   `"$(& "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath)\VC\Tools\Llvm\bin\clang.exe"`
 - **bpf2c.exe** — if `x64\Debug\bpf2c.exe` is missing, build it:
-  `msbuild ebpf-for-windows.sln /m /p:Configuration=Debug /p:Platform=x64 /t:tools\bpf2c`
+  `msbuild ebpf-for-windows.slnx /m /p:Configuration=Debug /p:Platform=x64 /t:tools\bpf2c`
 
 ## Quick Reference
 
