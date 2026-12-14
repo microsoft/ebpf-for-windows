@@ -203,11 +203,14 @@ $previousWdkTargetPlatform = $env:_EbpfWdkTargetPlatform
 try {
     $env:_EbpfWdkTargetPlatform = $Architecture
     # Solution restore only includes projects enabled in the selected configuration.
-    foreach ($configuration in @("Debug", "Release", "NativeOnlyDebug", "NativeOnlyRelease")) {
-        Invoke-MSBuild -Arguments "/m", "ebpf-for-windows.slnx", "/t:restore", "/p:Configuration=$configuration", "/p:Platform=$Architecture"
+    foreach ($configuration in @("Debug", "Release", "NativeOnlyDebug", "NativeOnlyRelease", "FuzzerDebug")) {
+        $restoreArguments = @("/m", "ebpf-for-windows.slnx", "/t:restore", "/p:Configuration=$configuration", "/p:Platform=$Architecture")
+        # Solution restore evaluates the WiX installer even for configurations it does not support.
+        if ($configuration -eq "FuzzerDebug" -or $Architecture -ieq "ARM64") {
+            $restoreArguments += "/p:SkipInvalidConfigurations=true"
+        }
+        Invoke-MSBuild -Arguments $restoreArguments
     }
-    # The WiX installer has no FuzzerDebug configuration, but solution restore still evaluates it.
-    Invoke-MSBuild -Arguments "/m", "ebpf-for-windows.slnx", "/t:restore", "/p:Configuration=FuzzerDebug", "/p:Platform=$Architecture", "/p:SkipInvalidConfigurations=true"
 }
 finally {
     if ($null -eq $previousWdkTargetPlatform) {
