@@ -264,13 +264,13 @@
     </Project>
   </Folder>
   <Folder Name="/libs/user/">
-    <Project Path="external/ebpf-verifier/build/libbtf/libbtf/libbtf.vcxproj">
+    <Project Path="external/ebpf-verifier/build/libbtf/libbtf/libbtf.vcxproj" Id="249e3fbc-0098-3e3e-80ae-c8f8ef6ab0e5">
       <BuildDependency Project="scripts/setup_build/setup_build.vcxproj" />
       <BuildType Solution="NativeOnlyDebug|*" Project="Debug" />
       <BuildType Solution="NativeOnlyRelease|*" Project="Release" />
       <Platform Solution="*|x86" Project="x64" />
     </Project>
-    <Project Path="external/ebpf-verifier/build/prevail.vcxproj">
+    <Project Path="external/ebpf-verifier/build/prevail.vcxproj" Id="7d5b4e68-c0fa-3f86-9405-f6400219b440">
       <BuildDependency Project="scripts/setup_build/setup_build.vcxproj" />
       <BuildType Solution="NativeOnlyDebug|*" Project="Debug" />
       <BuildType Solution="NativeOnlyRelease|*" Project="Release" />
@@ -457,14 +457,14 @@
     </Project>
   </Folder>
   <Folder Name="/tests/">
-    <Project Path="external/Catch2/build/src/Catch2.vcxproj">
+    <Project Path="external/Catch2/build/src/Catch2.vcxproj" Id="8d538cbe-01bf-4a2e-a98a-6c368fdf13d7">
       <BuildDependency Project="scripts/setup_build/setup_build.vcxproj" />
       <BuildType Solution="FuzzerDebug|*" Project="Debug" />
       <BuildType Solution="NativeOnlyDebug|*" Project="Debug" />
       <BuildType Solution="NativeOnlyRelease|*" Project="Release" />
       <Platform Solution="*|x86" Project="x64" />
     </Project>
-    <Project Path="external/Catch2/build/src/Catch2WithMain.vcxproj">
+    <Project Path="external/Catch2/build/src/Catch2WithMain.vcxproj" Id="8bd3552a-2cfb-4a59-ab15-2031b97ada1e">
       <BuildDependency Project="scripts/setup_build/setup_build.vcxproj" />
       <BuildType Solution="FuzzerDebug|*" Project="Debug" />
       <BuildType Solution="NativeOnlyDebug|*" Project="Debug" />
@@ -652,18 +652,24 @@
       <BuildType Solution="MinSizeRel|*" Project="Release" />
       <BuildType Solution="RelWithDebInfo|*" Project="Release" />
       <Platform Solution="*|x86" Project="x64" />
-      <Build Solution="*|x86" Project="false" />
-      <Build Solution="Debug|x86" />
       <Build Solution="FuzzerDebug|*" Project="false" />
+      <Build Solution="MinSizeRel|x86" Project="false" />
+      <Build Solution="NativeOnlyDebug|x86" Project="false" />
+      <Build Solution="NativeOnlyRelease|x86" Project="false" />
+      <Build Solution="Release|x86" Project="false" />
+      <Build Solution="RelWithDebInfo|x86" Project="false" />
     </Project>
     <Project Path="tests/stress/km/net_ebpf_stress_tests_km/net_ebpf_stress_tests_km.vcxproj" Id="4f082524-9496-44fa-8cba-4bc0bdc62568">
       <BuildType Solution="FuzzerDebug|*" Project="Debug" />
       <BuildType Solution="MinSizeRel|*" Project="Release" />
       <BuildType Solution="RelWithDebInfo|*" Project="Release" />
       <Platform Solution="*|x86" Project="x64" />
-      <Build Solution="*|x86" Project="false" />
-      <Build Solution="Debug|x86" />
       <Build Solution="FuzzerDebug|*" Project="false" />
+      <Build Solution="MinSizeRel|x86" Project="false" />
+      <Build Solution="NativeOnlyDebug|x86" Project="false" />
+      <Build Solution="NativeOnlyRelease|x86" Project="false" />
+      <Build Solution="Release|x86" Project="false" />
+      <Build Solution="RelWithDebInfo|x86" Project="false" />
     </Project>
     <Project Path="tests/stress/restart_test_controller/ebpf_restart_test_controller.vcxproj" Id="e3f9a8b4-5678-4abc-9def-123456789abc">
       <BuildDependency Project="scripts/setup_build/setup_build.vcxproj" />
@@ -711,7 +717,7 @@
       <Build Solution="FuzzerDebug|ARM64" Project="false" />
       <Build Solution="FuzzerDebug|x64" Project="false" />
     </Project>
-    <Project Path="tests/unit/test.vcxproj" Id="a4037e5d-b00c-4af1-9398-76b3ece95f62" DisplayName="unit_tests">
+    <Project Path="tests/unit/test.vcxproj" Id="a4037e5d-b00c-4af1-9398-76b3ece95f62">
       <BuildDependency Project="libs/service/service.vcxproj" />
       <BuildDependency Project="libs/ubpf/user/ubpf_user.vcxproj" />
       <BuildDependency Project="scripts/setup_build/setup_build.vcxproj" />
@@ -1004,7 +1010,7 @@
     </Project>
   </Folder>
   <Folder Name="/ubpf_fuzzer/">
-    <Project Path="external/ubpf/build_fuzzer/external/ebpf-verifier/libbtf/libbtf/libbtf.vcxproj">
+    <Project Path="external/ubpf/build_fuzzer/external/ebpf-verifier/libbtf/libbtf/libbtf.vcxproj" Id="29177ad5-b8d1-3730-8383-dec4eea3d7ff">
       <BuildType Solution="FuzzerDebug|x64" Project="RelWithDebInfo" />
       <BuildType Solution="NativeOnlyDebug|*" Project="Debug" />
       <BuildType Solution="NativeOnlyRelease|*" Project="Release" />
@@ -1024,7 +1030,7 @@
       <Build Solution="NativeOnlyRelease|*" Project="false" />
       <Build Solution="Release|x64" Project="false" />
     </Project>
-    <Project Path="external/ubpf/build_fuzzer/libfuzzer/ubpf_fuzzer.vcxproj">
+    <Project Path="external/ubpf/build_fuzzer/libfuzzer/ubpf_fuzzer.vcxproj" Id="dc858ca9-4786-31d2-8ea6-8aa211060e8b">
       <BuildDependency Project="external/ubpf/build_fuzzer/external/ebpf-verifier/prevail.vcxproj" />
       <BuildDependency Project="external/ubpf/build_fuzzer/vm/ubpf.vcxproj" />
       <BuildType Solution="FuzzerDebug|x64" Project="RelWithDebInfo" />
@@ -1036,7 +1042,7 @@
       <Build Solution="NativeOnlyRelease|*" Project="false" />
       <Build Solution="Release|x64" Project="false" />
     </Project>
-    <Project Path="external/ubpf/build_fuzzer/vm/compat/libraries/win-c/win-c.vcxproj">
+    <Project Path="external/ubpf/build_fuzzer/vm/compat/libraries/win-c/win-c.vcxproj" Id="e27119d4-9623-3363-885b-9755808aace8">
       <BuildType Solution="FuzzerDebug|x64" Project="RelWithDebInfo" />
       <BuildType Solution="NativeOnlyDebug|*" Project="Debug" />
       <BuildType Solution="NativeOnlyRelease|*" Project="Release" />
@@ -1046,7 +1052,7 @@
       <Build Solution="NativeOnlyRelease|*" Project="false" />
       <Build Solution="Release|x64" Project="false" />
     </Project>
-    <Project Path="external/ubpf/build_fuzzer/vm/ubpf.vcxproj">
+    <Project Path="external/ubpf/build_fuzzer/vm/ubpf.vcxproj" Id="9164812b-f692-3c70-ba28-12e711c00cce">
       <BuildType Solution="FuzzerDebug|x64" Project="RelWithDebInfo" />
       <BuildType Solution="NativeOnlyDebug|*" Project="Debug" />
       <BuildType Solution="NativeOnlyRelease|*" Project="Release" />
