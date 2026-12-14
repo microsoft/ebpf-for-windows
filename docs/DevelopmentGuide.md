@@ -32,6 +32,13 @@ Coding Conventions
 * **DON'T** use commented-out code, or code in an `#if 0` or equivalent.  Make sure all code is actually
   built.
 
+Control Device Handle Access
+----------------------------
+
+eBPF core exposes a device that accepts IOCTLs requiring `FILE_READ_DATA | FILE_WRITE_DATA`.
+eBPF objects such as programs, links, and maps are also backed by file objects, but are
+created so that no IOCTLs can be issued to them.
+
 Header Files
 ------------
 

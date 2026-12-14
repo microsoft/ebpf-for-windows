@@ -39,7 +39,7 @@ ebpf_handle_create(_Out_ ebpf_handle_t* handle, _Inout_ ebpf_base_object_t* obje
 
     status = ZwCreateFile(
         &file_handle,
-        GENERIC_READ | GENERIC_WRITE,
+        0, // Object handles must not have the data access rights required by the control IOCTL.
         &object_attributes,
         &io_status_block,
         NULL,

@@ -3,7 +3,9 @@
 
 #define CATCH_CONFIG_RUNNER
 
+// clang-format off
 #include <winsock2.h>
+// clang-format on
 
 #include "../sample/ext/common/sample_ext_helper.h"
 #include "api_internal.h"
@@ -12,8 +14,10 @@
 #include "bpf/libbpf.h"
 #include "catch_wrapper.hpp"
 #include "common_tests.h"
+#include "device_helper.hpp"
 #include "ebpf_core_structs.h"
 #include "ebpf_ring_buffer_record.h"
+#include "ebpf_shared_framework.h"
 #include "ebpf_store_helper.h"
 #include "ebpf_structs.h"
 #include "misc_helper.h"
@@ -40,6 +44,7 @@
 #include <processthreadsapi.h>
 #include <thread>
 #include <vector>
+#include <winioctl.h>
 using namespace std::chrono_literals;
 
 static int _stress_test_duration = 60; // Default to 60 seconds.
@@ -1029,6 +1034,100 @@ TEST_CASE("duplicate_fd", "")
     REQUIRE(bpf_map_lookup_elem(map_fd1, &key, &value) == 0);
 
     REQUIRE(ebpf_close_fd(map_fd1) == EBPF_SUCCESS);
+}
+
+static void
+_require_control_ioctl_access_denied(HANDLE handle)
+{
+    ebpf_operation_get_next_id_request_t request{};
+    request.header.id = EBPF_OPERATION_GET_NEXT_MAP_ID;
+    request.header.length = sizeof(request);
+    ebpf_operation_get_next_id_reply_t reply{};
+    DWORD bytes_returned = 0;
+    BOOL result = DeviceIoControl(
+        handle,
+        IOCTL_EBPF_CTL_METHOD_BUFFERED,
+        &request,
+        sizeof(request),
+        &reply,
+        sizeof(reply),
+        &bytes_returned,
+        nullptr);
+    DWORD error = GetLastError();
+    REQUIRE_FALSE(result);
+    REQUIRE(error == ERROR_ACCESS_DENIED);
+}
+
+TEST_CASE("control_ioctl_handle_access", "[ioctl]")
+{
+    unique_fd map_fd(
+        bpf_map_create(BPF_MAP_TYPE_ARRAY, "ioctl_access", sizeof(uint32_t), sizeof(uint32_t), 1, nullptr));
+    REQUIRE(map_fd);
+
+    for (DWORD access : {DWORD{0}, DWORD{GENERIC_READ}, DWORD{GENERIC_WRITE}, DWORD{GENERIC_READ | GENERIC_WRITE}}) {
+        CAPTURE(access);
+        unique_handle handle(CreateFileW(EBPF_DEVICE_WIN32_NAME, access, 0, nullptr, CREATE_ALWAYS, 0, nullptr));
+        REQUIRE(handle);
+        if (access != (GENERIC_READ | GENERIC_WRITE)) {
+            _require_control_ioctl_access_denied(handle.get());
+        }
+
+        // The old FILE_ANY_ACCESS code must not provide a way around the access check.
+        DWORD bytes_returned = 0;
+        BOOL result = DeviceIoControl(
+            handle.get(),
+            CTL_CODE(EBPF_IOCTL_TYPE, 0x900, METHOD_BUFFERED, FILE_ANY_ACCESS),
+            nullptr,
+            0,
+            nullptr,
+            0,
+            &bytes_returned,
+            nullptr);
+        DWORD error = GetLastError();
+        REQUIRE_FALSE(result);
+        REQUIRE(error == ERROR_INVALID_FUNCTION);
+    }
+}
+
+TEST_CASE("object_handle_ioctl_access", "[ioctl]")
+{
+    native_module_helper_t native_helper;
+    native_helper.initialize("test_sample_ebpf", EBPF_EXECUTION_NATIVE);
+    bpf_object* object = nullptr;
+    fd_t program_fd = ebpf_fd_invalid;
+    REQUIRE(
+        program_load_helper(
+            native_helper.get_file_name().c_str(), BPF_PROG_TYPE_SAMPLE, EBPF_EXECUTION_NATIVE, &object, &program_fd) ==
+        0);
+    bpf_object_ptr object_ptr(object);
+    hook_helper_t hook(EBPF_ATTACH_TYPE_SAMPLE);
+    bpf_link* link = hook.attach(program_fd, nullptr, 0);
+    REQUIRE(link != nullptr);
+    unique_fd map_fd(
+        bpf_map_create(BPF_MAP_TYPE_ARRAY, "ioctl_access", sizeof(uint32_t), sizeof(uint32_t), 1, nullptr));
+    REQUIRE(map_fd);
+
+    const char* pin_path = "BPF:\\ioctl_access_map";
+    REQUIRE(bpf_obj_pin(map_fd.get(), pin_path) == 0);
+    unique_fd reopened_map(bpf_obj_get(pin_path));
+    REQUIRE(ebpf_object_unpin(pin_path) == EBPF_SUCCESS);
+    REQUIRE(reopened_map);
+
+    for (fd_t fd : {map_fd.get(), reopened_map.get(), program_fd, bpf_link__fd(link), object->native_module_fd}) {
+        CAPTURE(fd);
+        HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+        REQUIRE(handle != INVALID_HANDLE_VALUE);
+        REQUIRE(GetFileType(handle) == FILE_TYPE_CHAR);
+        _require_control_ioctl_access_denied(handle);
+
+        fd_t duplicate_fd = ebpf_fd_invalid;
+        REQUIRE(ebpf_duplicate_fd(fd, &duplicate_fd) == EBPF_SUCCESS);
+        unique_fd duplicate(duplicate_fd);
+        HANDLE duplicate_handle = reinterpret_cast<HANDLE>(_get_osfhandle(duplicate.get()));
+        REQUIRE(GetFileType(duplicate_handle) == FILE_TYPE_CHAR);
+        _require_control_ioctl_access_denied(duplicate_handle);
+        REQUIRE(_close(duplicate.release()) == 0);
+    }
 }
 
 TEST_CASE("tailcall_load_test_native", "[tailcall_load_test]") { tailcall_load_test("tail_call_multiple.sys"); }

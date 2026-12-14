@@ -350,16 +350,6 @@ Exit:
     EBPF_EXT_RETURN_RESULT(result);
 }
 
-void
-net_ebpf_extension_wfp_filter_context_detach(_Inout_ net_ebpf_extension_wfp_filter_context_t* filter_context)
-{
-    // Since the hook client is detaching, the eBPF program should not be invoked any further.
-    // The context_deleting field in filter_context is set to TRUE for this reason. This way any
-    // lingering WFP classify callbacks will exit as it would not find any hook client associated
-    // with the filter context. This is best effort & no locks are held.
-    filter_context->context_deleting = TRUE;
-}
-
 bool
 net_ebpf_ext_filter_context_all_deleted(_In_ net_ebpf_extension_wfp_filter_context_t* filter_context)
 {
@@ -456,6 +446,9 @@ _IRQL_requires_(PASSIVE_LEVEL) void net_ebpf_extension_delete_wfp_filters(
     KIRQL old_irql;
 
     ASSERT(wfp_engine_handle != NULL);
+
+    // Stop invoking eBPF programs before removing the filters that reference this context.
+    filter_context->context_deleting = TRUE;
 
     for (uint32_t index = 0; index < filter_count; index++) {
         // State transitions are serialized under the context lock, but the lock is dropped across

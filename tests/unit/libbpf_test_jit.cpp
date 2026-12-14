@@ -18,6 +18,8 @@
 #include "test_helper.hpp"
 
 #include <fstream>
+#include <set>
+#include <string>
 
 // Pulling in the prevail namespace to get the definitions in spec/vm_isa.hpp.
 // See: https://github.com/vbpf/prevail/issues/876
@@ -253,7 +255,8 @@ TEST_CASE("valid bpf_load_program_xattr-jit", "[libbpf][deprecated]") { _test_va
 #endif
 
 // Define macros that appear in the Linux man page to values in ebpf_vm_isa.h.
-#define BPF_LD_MAP_FD(reg, fd) {INST_OP_LDDW_IMM, (reg), 1, 0, (fd)}, {0}
+#define BPF_LD_MAP_FD(reg, fd) \
+    {INST_OP_LDDW_IMM, (reg), 1, 0, (fd)}, { 0 }
 #define BPF_ALU64_IMM(op, reg, imm) {INST_CLS_ALU64 | INST_SRC_IMM | ((op) << 4), (reg), 0, 0, (imm)}
 #define BPF_MOV64_IMM(reg, imm) {INST_CLS_ALU64 | INST_SRC_IMM | 0xb0, (reg), 0, 0, (imm)}
 #define BPF_MOV64_REG(dst, src) {INST_CLS_ALU64 | INST_SRC_REG | 0xb0, (dst), (src), 0, 0}
@@ -319,6 +322,25 @@ TEST_CASE("valid bpf_load_program with map-jit", "[libbpf][deprecated]") { test_
 
 #if !defined(CONFIG_BPF_JIT_DISABLED)
 static void
+_test_cgroup_sock_addr_maps(_In_ struct bpf_object* object, bool loaded)
+{
+    std::set<std::string> expected_map_names = {
+        "socket_cookie_map",
+        "egress_connection_policy_map",
+        "ingress_connection_policy_map",
+        "listen_connection_policy_map"};
+
+    struct bpf_map* map = nullptr;
+    bpf_object__for_each_map(map, object)
+    {
+        CAPTURE(bpf_map__name(map));
+        REQUIRE(expected_map_names.erase(bpf_map__name(map)) == 1);
+        REQUIRE((bpf_map__fd(map) != ebpf_fd_invalid) == loaded);
+    }
+    REQUIRE(expected_map_names.empty());
+}
+
+static void
 _test_bpf_object_load_with_o()
 {
     _test_helper_libbpf test_helper;
@@ -344,21 +366,7 @@ _test_bpf_object_load_with_o()
 
     REQUIRE(bpf_program__set_type(program, BPF_PROG_TYPE_CGROUP_SOCK_ADDR) == 0);
 
-    struct bpf_map* map = bpf_object__next_map(object, nullptr);
-    REQUIRE(map != nullptr);
-    REQUIRE(strcmp(bpf_map__name(map), "socket_cookie_map") == 0);
-    REQUIRE(bpf_map__fd(map) == ebpf_fd_invalid);
-    map = bpf_object__next_map(object, map);
-    REQUIRE(strcmp(bpf_map__name(map), "egress_connection_policy_map") == 0);
-    REQUIRE(bpf_map__fd(map) == ebpf_fd_invalid);
-    map = bpf_object__next_map(object, map);
-    REQUIRE(strcmp(bpf_map__name(map), "ingress_connection_policy_map") == 0);
-    REQUIRE(bpf_map__fd(map) == ebpf_fd_invalid);
-    map = bpf_object__next_map(object, map);
-    REQUIRE(strcmp(bpf_map__name(map), "listen_connection_policy_map") == 0);
-    REQUIRE(bpf_map__fd(map) == ebpf_fd_invalid);
-    map = bpf_object__next_map(object, map);
-    REQUIRE(map == nullptr);
+    _test_cgroup_sock_addr_maps(object, false);
 
     // Trying to attach the program should fail since it's not loaded yet.
     bpf_link_ptr link(bpf_program__attach(program));
@@ -373,21 +381,7 @@ _test_bpf_object_load_with_o()
     REQUIRE(link != nullptr);
 
     // The maps should now have FDs.
-    map = bpf_object__next_map(object, nullptr);
-    REQUIRE(map != nullptr);
-    REQUIRE(strcmp(bpf_map__name(map), "socket_cookie_map") == 0);
-    REQUIRE(bpf_map__fd(map) != ebpf_fd_invalid);
-    map = bpf_object__next_map(object, map);
-    REQUIRE(strcmp(bpf_map__name(map), "egress_connection_policy_map") == 0);
-    REQUIRE(bpf_map__fd(map) != ebpf_fd_invalid);
-    map = bpf_object__next_map(object, map);
-    REQUIRE(strcmp(bpf_map__name(map), "ingress_connection_policy_map") == 0);
-    REQUIRE(bpf_map__fd(map) != ebpf_fd_invalid);
-    map = bpf_object__next_map(object, map);
-    REQUIRE(strcmp(bpf_map__name(map), "listen_connection_policy_map") == 0);
-    REQUIRE(bpf_map__fd(map) != ebpf_fd_invalid);
-    map = bpf_object__next_map(object, map);
-    REQUIRE(map == nullptr);
+    _test_cgroup_sock_addr_maps(object, true);
 
     REQUIRE(bpf_link__destroy(link.release()) == 0);
     bpf_object__close(object);
@@ -432,21 +426,7 @@ _test_bpf_object_load_with_o_from_memory()
 
     REQUIRE(bpf_program__set_type(program, BPF_PROG_TYPE_CGROUP_SOCK_ADDR) == 0);
 
-    struct bpf_map* map = bpf_object__next_map(object, nullptr);
-    REQUIRE(map != nullptr);
-    REQUIRE(strcmp(bpf_map__name(map), "socket_cookie_map") == 0);
-    REQUIRE(bpf_map__fd(map) == ebpf_fd_invalid);
-    map = bpf_object__next_map(object, map);
-    REQUIRE(strcmp(bpf_map__name(map), "egress_connection_policy_map") == 0);
-    REQUIRE(bpf_map__fd(map) == ebpf_fd_invalid);
-    map = bpf_object__next_map(object, map);
-    REQUIRE(strcmp(bpf_map__name(map), "ingress_connection_policy_map") == 0);
-    REQUIRE(bpf_map__fd(map) == ebpf_fd_invalid);
-    map = bpf_object__next_map(object, map);
-    REQUIRE(strcmp(bpf_map__name(map), "listen_connection_policy_map") == 0);
-    REQUIRE(bpf_map__fd(map) == ebpf_fd_invalid);
-    map = bpf_object__next_map(object, map);
-    REQUIRE(map == nullptr);
+    _test_cgroup_sock_addr_maps(object, false);
 
     // Trying to attach the program should fail since it's not loaded yet.
     bpf_link_ptr link(bpf_program__attach(program));
@@ -461,21 +441,7 @@ _test_bpf_object_load_with_o_from_memory()
     REQUIRE(link != nullptr);
 
     // The maps should now have FDs.
-    map = bpf_object__next_map(object, nullptr);
-    REQUIRE(map != nullptr);
-    REQUIRE(strcmp(bpf_map__name(map), "socket_cookie_map") == 0);
-    REQUIRE(bpf_map__fd(map) != ebpf_fd_invalid);
-    map = bpf_object__next_map(object, map);
-    REQUIRE(strcmp(bpf_map__name(map), "egress_connection_policy_map") == 0);
-    REQUIRE(bpf_map__fd(map) != ebpf_fd_invalid);
-    map = bpf_object__next_map(object, map);
-    REQUIRE(strcmp(bpf_map__name(map), "ingress_connection_policy_map") == 0);
-    REQUIRE(bpf_map__fd(map) != ebpf_fd_invalid);
-    map = bpf_object__next_map(object, map);
-    REQUIRE(strcmp(bpf_map__name(map), "listen_connection_policy_map") == 0);
-    REQUIRE(bpf_map__fd(map) != ebpf_fd_invalid);
-    map = bpf_object__next_map(object, map);
-    REQUIRE(map == nullptr);
+    _test_cgroup_sock_addr_maps(object, true);
 
     REQUIRE(bpf_link__destroy(link.release()) == 0);
     bpf_object__close(object);

@@ -147,6 +147,10 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="socket_tests.cpp" />
+    <ClCompile Include="socket_tests_process_exit.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="socket_tests_process_exit.h" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="$(SolutionDir)ebpfapi\ebpfapi.vcxproj">

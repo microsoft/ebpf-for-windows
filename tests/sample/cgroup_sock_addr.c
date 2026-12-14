@@ -63,9 +63,10 @@ authorize_v4(bpf_sock_addr_t* ctx, void* connection_policy_map)
     tuple_key.remote_port = ctx->user_port;
     tuple_key.protocol = ctx->protocol;
 
-    update_socket_cookie_map_entry(ctx, &tuple_key);
-
     verdict = bpf_map_lookup_elem(connection_policy_map, &tuple_key);
+    if (verdict != NULL) {
+        update_socket_cookie_map_entry(ctx, &tuple_key);
+    }
 
     return (verdict != NULL) ? *verdict : BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT;
 }
@@ -79,9 +80,10 @@ authorize_v6(bpf_sock_addr_t* ctx, void* connection_policy_map)
     tuple_key.remote_port = ctx->user_port;
     tuple_key.protocol = ctx->protocol;
 
-    update_socket_cookie_map_entry(ctx, &tuple_key);
-
     verdict = bpf_map_lookup_elem(connection_policy_map, &tuple_key);
+    if (verdict != NULL) {
+        update_socket_cookie_map_entry(ctx, &tuple_key);
+    }
 
     return (verdict != NULL) ? *verdict : BPF_SOCK_ADDR_VERDICT_PROCEED_SOFT;
 }

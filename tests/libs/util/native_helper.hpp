@@ -52,7 +52,11 @@ typedef class _native_module_helper
         initialize(file_name_prefix, execution_type, true);
     }
     void
-    initialize(_In_z_ const char* file_name_prefix, ebpf_execution_type_t execution_type, bool is_main_thread);
+    initialize(
+        _In_z_ const char* file_name_prefix,
+        ebpf_execution_type_t execution_type,
+        bool is_main_thread,
+        bool detach_existing_links = true);
     std::string
     get_file_name() const
     {
