@@ -3,7 +3,7 @@
 
 // Build the exported definition instead of the header-only inline copy. ebpf_error.h keeps the
 // inline copy by default so SDK/NuGet consumers of the header do not inherit a link dependency
-// on a library that the package does not ship (review comment on PR #5771).
+// on a library that the package does not ship.
 #define EBPF_RESULT_TO_NTSTATUS_NO_INLINE
 
 #include "ebpf_result.h"

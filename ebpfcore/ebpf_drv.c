@@ -11,7 +11,7 @@
 // Opt this translation unit into the external declaration of ebpf_result_to_ntstatus() so the
 // linker extracts ebpf_error.obj from the platform library and processes its dllexport
 // directive, making the symbol actually exported from ebpfcore.sys for extension drivers such
-// as netebpfext.sys (review comment on PR #5771: opt an ebpfcore caller into the external
+// as netebpfext.sys (opt an ebpfcore caller into the external
 // declaration). Must precede every include: ebpf_error.h must see the macro.
 #define EBPF_RESULT_TO_NTSTATUS_NO_INLINE
 
