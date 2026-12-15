@@ -21,6 +21,12 @@ typedef _Return_type_success_(return >= 0) LONG NTSTATUS;
 // (and also show the Win32 error code that the NTSTATUS maps to).
 // This should be consistent with win32_error_code_to_ebpf_result()
 // in include\ebpf_utilities.h.
+//
+// The table below backs both directions of the conversion. The reverse mapping
+// (_ntstatus_to_ebpf_result) stays header-only; the forward mapping is exposed through the
+// exported ebpf_result_to_ntstatus() symbol (declared below, defined in libs\runtime\ebpf_error.c)
+// so that extension drivers such as netebpfext.sys can consume it from ebpfcore.sys instead of
+// duplicating the mapping table.
 static const NTSTATUS _ebpf_result_mapping[] = {
     /* EBPF_SUCCESS */ (NTSTATUS)STATUS_SUCCESS /* ERROR_SUCCESS */,
     /* EBPF_VERIFICATION_FAILED */ (NTSTATUS)STATUS_VERIFIER_STOP /* ERROR_VERIFIER_STOP */,
@@ -68,19 +74,22 @@ static_assert(
  *
  * @param[in] result ebpf_result_t to map.
  * @return The generic NTSTATUS code.
+ *
+ * @note This is the externally visible copy of the routine: it is exported as the
+ * ebpf_result_to_ntstatus() symbol (defined in libs\runtime\ebpf_error.c) so that extension
+ * drivers such as netebpfext.sys can consume it from ebpfcore.sys instead of duplicating the
+ * mapping table. Consumers must include this header, link against the platform library, and
+ * reference the exported function.
  */
-static inline NTSTATUS
-ebpf_result_to_ntstatus(ebpf_result_t result)
+#ifdef __cplusplus
+extern "C"
 {
-
-    if (result < 0) {
-        return (NTSTATUS)STATUS_UNSUCCESSFUL;
-    }
-    if (result >= ARRAYSIZE(_ebpf_result_mapping)) {
-        return (NTSTATUS)STATUS_UNSUCCESSFUL;
-    }
-    return _ebpf_result_mapping[result];
+#endif
+    __declspec(dllexport) NTSTATUS
+    ebpf_result_to_ntstatus(ebpf_result_t result);
+#ifdef __cplusplus
 }
+#endif
 
 /**
  * @brief Map an NTSTATUS code to an ebpf_result_t.
