@@ -4,6 +4,7 @@
 #include "ebpf_result.h"
 
 // Must be included last to avoid macro redefinition errors for ntstatus.
+#include "ebpf_platform.h"
 #include "ebpf_error.h"
 
 /**
