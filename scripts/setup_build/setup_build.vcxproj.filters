@@ -19,6 +19,12 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
+    <CopyFileToFolders Include="..\..\1es\*.ps1">
+      <Filter>Source Files</Filter>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="..\..\1es\unattend.xml">
+      <Filter>Source Files</Filter>
+    </CopyFileToFolders>
     <CopyFileToFolders Include="..\setup-ebpf.ps1">
       <Filter>Source Files</Filter>
     </CopyFileToFolders>
