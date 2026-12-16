@@ -2554,6 +2554,11 @@ _link_set_legacy_mode_idempotent(ebpf_execution_type_t execution_type)
     // Detach and destroy the link. If the second call leaked a reference, this would leave a
     // dangling kernel object whose refcount never reaches zero.
     hook.detach_and_close_link(&link);
+
+    // Verify the link object has been fully cleaned up.
+    uint32_t next_link_id;
+    REQUIRE(bpf_link_get_next_id(0, &next_link_id) < 0);
+    REQUIRE(errno == ENOENT);
 }
 
 DECLARE_ALL_TEST_CASES("link_set_legacy_mode_idempotent", "[end_to_end]", _link_set_legacy_mode_idempotent);
