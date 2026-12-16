@@ -34,7 +34,7 @@ bpf_object__pin(struct bpf_object* obj, const char* path)
         bpf_object__for_each_map(map, obj)
         {
             if (path && map->pin_path) {
-                ebpf_object_unpin_if_matches_cleanup(map->map_fd, map->pin_path, map->pin_cookie);
+                ebpf_object_unpin_cleanup(map->pin_path);
                 map->pinned = false;
             }
         }

@@ -59,14 +59,6 @@ extern "C"
         const cxplat_utf8_string_t* path,
         ebpf_core_object_t* object);
 
-    _Must_inspect_result_ ebpf_result_t
-    ebpf_pinning_table_insert_with_cookie(
-        ebpf_pinning_table_t* pinning_table,
-        _In_ const GUID* namespace_id,
-        const cxplat_utf8_string_t* path,
-        ebpf_core_object_t* object,
-        _Out_opt_ uint64_t* cookie);
-
     /**
      * @brief Find an entry in the pinning table and acquire a reference on the
      *  object associate with it.
@@ -112,14 +104,6 @@ extern "C"
         _In_ const GUID* namespace_id,
         const cxplat_utf8_string_t* path,
         _In_ const ebpf_core_object_t* expected_object);
-
-    _Must_inspect_result_ ebpf_result_t
-    ebpf_pinning_table_delete_with_cookie(
-        ebpf_pinning_table_t* pinning_table,
-        _In_ const GUID* namespace_id,
-        const cxplat_utf8_string_t* path,
-        _In_ const ebpf_core_object_t* expected_object,
-        uint64_t cookie);
 
     /**
      * @brief Returns all entries in the pinning table of specified object type after acquiring a reference.

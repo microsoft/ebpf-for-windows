@@ -237,7 +237,7 @@ class native_module
             if (map_handles[index] != ebpf_handle_invalid) {
                 if (pin_ownership[index] == EBPF_NATIVE_MAP_PIN_CREATED) {
                     auto path = pin_path(index);
-                    auto result = ebpf_core_delete_pinning_with_cookie(map_handles[index], &path, pin_cookies[index]);
+                    auto result = ebpf_core_delete_pinning_if_matches(map_handles[index], &path);
                     CHECK((result == EBPF_SUCCESS || result == EBPF_KEY_NOT_FOUND));
                 }
                 CHECK(ebpf_handle_close(map_handles[index]) == EBPF_SUCCESS);
@@ -262,11 +262,9 @@ class native_module
             "BPF:\\",
             map_handles.size(),
             map_handles.data(),
-            nullptr,
             program_handles.size(),
             program_handles.data(),
-            pin_ownership.data(),
-            pin_cookies.data());
+            pin_ownership.data());
     }
 
     ebpf_native_test_snapshot_t
@@ -287,7 +285,6 @@ class native_module
     std::array<ebpf_handle_t, 3> map_handles{};
     std::array<ebpf_handle_t, 2> program_handles{};
     std::array<uint8_t, 3> pin_ownership{};
-    std::array<uint64_t, 3> pin_cookies{};
 
   private:
     static NTSTATUS
@@ -427,16 +424,7 @@ raw_duplicate_load(const GUID& scope, const GUID& module_id)
         }
     } cleanup{maps, programs, ownership};
     auto result = ebpf_native_load_programs(
-        &scope,
-        &module_id,
-        "BPF:\\",
-        maps.size(),
-        maps.data(),
-        nullptr,
-        programs.size(),
-        programs.data(),
-        ownership.data(),
-        nullptr);
+        &scope, &module_id, "BPF:\\", maps.size(), maps.data(), programs.size(), programs.data(), ownership.data());
     for (auto handle : maps) {
         REQUIRE(handle == ebpf_handle_invalid);
     }

@@ -59,7 +59,6 @@ typedef struct _ebpf_native_map
     cxplat_utf8_string_t pin_path;
     bool reused;
     bool pinned;
-    uint64_t pin_cookie;
 } ebpf_native_map_t;
 
 typedef struct _ebpf_native_program
@@ -676,8 +675,7 @@ _ebpf_native_clean_up_maps(
             // Map should only be unpinned if this is a failure case, and the map
             // was created and pinned while loading the native module.
             if (map->pin_path.value && map->pinned && !map->reused) {
-                ebpf_result_t result =
-                    ebpf_core_delete_pinning_with_cookie(map->handle, &map->pin_path, map->pin_cookie);
+                ebpf_result_t result = ebpf_core_delete_pinning_if_matches(map->handle, &map->pin_path);
                 if (result != EBPF_SUCCESS && result != EBPF_KEY_NOT_FOUND) {
                     EBPF_LOG_MESSAGE_ERROR(
                         EBPF_TRACELOG_LEVEL_ERROR, EBPF_TRACELOG_KEYWORD_NATIVE, "Native pin rollback failed", result);
@@ -1858,8 +1856,7 @@ _ebpf_native_create_maps(_Inout_ ebpf_native_module_instance_t* instance, _In_op
 
         // If pin_path is set and the map is not yet pinned, pin it now.
         if (native_map->pin_path.value != NULL && !native_map->pinned) {
-            result = ebpf_core_insert_pinning(
-                &instance->namespace_id, native_map->handle, &native_map->pin_path, &native_map->pin_cookie);
+            result = ebpf_core_update_pinning(&instance->namespace_id, native_map->handle, &native_map->pin_path);
             if (result != EBPF_SUCCESS) {
                 break;
             }
@@ -2665,11 +2662,9 @@ ebpf_native_load_programs(
     _In_opt_z_ const char* pin_root_path,
     size_t count_of_map_handles,
     _Out_writes_opt_(count_of_map_handles) ebpf_handle_t* map_handles,
-    _Out_writes_opt_(count_of_map_handles) uint8_t* map_reused,
     size_t count_of_program_handles,
     _Out_writes_(count_of_program_handles) ebpf_handle_t* program_handles,
-    _Out_writes_opt_(count_of_map_handles) uint8_t* map_pin_ownership,
-    _Out_writes_opt_(count_of_map_handles) uint64_t* map_pin_cookies)
+    _Out_writes_opt_(count_of_map_handles) uint8_t* map_pin_ownership)
 {
     EBPF_LOG_ENTRY();
     ebpf_result_t result;
@@ -2802,13 +2797,7 @@ ebpf_native_load_programs(
                                    : instance.maps[i].reused ? EBPF_NATIVE_MAP_PIN_REUSED
                                                              : EBPF_NATIVE_MAP_PIN_CREATED;
         }
-        if (map_pin_cookies != NULL) {
-            map_pin_cookies[i] = instance.maps[i].pin_cookie;
-        }
         map_handles[i] = instance.maps[i].handle;
-        if (map_reused != NULL) {
-            map_reused[i] = instance.maps[i].reused ? 1 : 0;
-        }
         instance.maps[i].handle = ebpf_handle_invalid;
     }
 

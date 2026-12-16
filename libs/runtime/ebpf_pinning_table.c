@@ -29,24 +29,12 @@ typedef struct _ebpf_pinning_table
 {
     _Guarded_by_(lock) ebpf_hash_table_t* hash_table;
     ebpf_lock_t lock;
-    uint64_t next_cookie;
 } ebpf_pinning_table_t;
-
-#if defined(EBPF_RUNTIME_TEST_INSTRUMENTATION)
-void
-ebpf_pinning_table_test_set_cookie_counter(_Inout_ ebpf_pinning_table_t* table, uint64_t value)
-{
-    ebpf_lock_state_t state = ebpf_lock_lock(&table->lock);
-    table->next_cookie = value;
-    ebpf_lock_unlock(&table->lock, state);
-}
-#endif
 
 typedef struct _ebpf_scoped_pinning_entry
 {
     ebpf_pinning_entry_t entry;
     cxplat_utf8_string_t key;
-    uint64_t cookie;
     // The visible path aliases the owned GUID || path key; snapshots duplicate only the visible tail.
     uint8_t key_bytes[1];
 } ebpf_scoped_pinning_entry_t;
@@ -176,17 +164,6 @@ ebpf_pinning_table_insert(
     const cxplat_utf8_string_t* path,
     ebpf_core_object_t* object)
 {
-    return ebpf_pinning_table_insert_with_cookie(pinning_table, namespace_id, path, object, NULL);
-}
-
-_Must_inspect_result_ ebpf_result_t
-ebpf_pinning_table_insert_with_cookie(
-    ebpf_pinning_table_t* pinning_table,
-    _In_ const GUID* namespace_id,
-    const cxplat_utf8_string_t* path,
-    ebpf_core_object_t* object,
-    _Out_opt_ uint64_t* cookie)
-{
     if (namespace_id == NULL || memcmp(namespace_id, &object->namespace_id, sizeof(GUID)) != 0) {
         return EBPF_INVALID_ARGUMENT;
     }
@@ -216,12 +193,6 @@ ebpf_pinning_table_insert_with_cookie(
     entry->entry.object = object;
     const cxplat_utf8_string_t* stored_key = &entry->key;
     ebpf_lock_state_t state = ebpf_lock_lock(&pinning_table->lock);
-    if (pinning_table->next_cookie == UINT64_MAX) {
-        ebpf_lock_unlock(&pinning_table->lock, state);
-        ebpf_free(entry);
-        return EBPF_ARITHMETIC_OVERFLOW;
-    }
-    entry->cookie = ++pinning_table->next_cookie;
     result = ebpf_hash_table_update(
         pinning_table->hash_table,
         NULL,
@@ -229,9 +200,6 @@ ebpf_pinning_table_insert_with_cookie(
         (const uint8_t*)&entry,
         EBPF_HASH_TABLE_OPERATION_INSERT);
     if (result == EBPF_SUCCESS) {
-        if (cookie != NULL) {
-            *cookie = entry->cookie;
-        }
         EBPF_OBJECT_ACQUIRE_REFERENCE_USER(object);
         ebpf_interlocked_increment_int32(&object->pinned_path_count);
         entry = NULL;
@@ -277,8 +245,7 @@ _ebpf_pinning_table_delete(
     ebpf_pinning_table_t* pinning_table,
     _In_ const GUID* namespace_id,
     const cxplat_utf8_string_t* path,
-    _In_opt_ const ebpf_core_object_t* expected_object,
-    uint64_t cookie)
+    _In_opt_ const ebpf_core_object_t* expected_object)
 {
     uint8_t key_bytes[sizeof(GUID) + EBPF_MAX_PIN_PATH_LENGTH];
     cxplat_utf8_string_t key;
@@ -292,8 +259,7 @@ _ebpf_pinning_table_delete(
     ebpf_lock_state_t state = ebpf_lock_lock(&pinning_table->lock);
     result = ebpf_hash_table_find(pinning_table->hash_table, (const uint8_t*)&key_pointer, (uint8_t**)&entry);
     if (result == EBPF_SUCCESS) {
-        if ((expected_object != NULL && (*entry)->entry.object != expected_object) ||
-            (cookie != 0 && (*entry)->cookie != cookie)) {
+        if (expected_object != NULL && (*entry)->entry.object != expected_object) {
             result = EBPF_KEY_NOT_FOUND;
         } else {
             removed_entry = *entry;
@@ -316,7 +282,7 @@ _Must_inspect_result_ ebpf_result_t
 ebpf_pinning_table_delete(
     ebpf_pinning_table_t* pinning_table, _In_ const GUID* namespace_id, const cxplat_utf8_string_t* path)
 {
-    return _ebpf_pinning_table_delete(pinning_table, namespace_id, path, NULL, 0);
+    return _ebpf_pinning_table_delete(pinning_table, namespace_id, path, NULL);
 }
 
 _Must_inspect_result_ ebpf_result_t
@@ -329,21 +295,7 @@ ebpf_pinning_table_delete_if_matches(
     if (expected_object == NULL) {
         return EBPF_INVALID_ARGUMENT;
     }
-    return _ebpf_pinning_table_delete(pinning_table, namespace_id, path, expected_object, 0);
-}
-
-_Must_inspect_result_ ebpf_result_t
-ebpf_pinning_table_delete_with_cookie(
-    ebpf_pinning_table_t* pinning_table,
-    _In_ const GUID* namespace_id,
-    const cxplat_utf8_string_t* path,
-    _In_ const ebpf_core_object_t* expected_object,
-    uint64_t cookie)
-{
-    if (cookie == 0 || expected_object == NULL) {
-        return EBPF_INVALID_ARGUMENT;
-    }
-    return _ebpf_pinning_table_delete(pinning_table, namespace_id, path, expected_object, cookie);
+    return _ebpf_pinning_table_delete(pinning_table, namespace_id, path, expected_object);
 }
 
 static bool

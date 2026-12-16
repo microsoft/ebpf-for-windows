@@ -13,7 +13,7 @@ extern "C"
 
 #define EBPFPROTOCOL____HEADER_PAD_SIZE ((uint8_t)2U)
 
-#define EBPFPROTOCOL____MAX_OPERATION_ID ((uint8_t)50U)
+#define EBPFPROTOCOL____MAX_OPERATION_ID ((uint8_t)47U)
 
 #define EBPFPROTOCOL____OP_CREATE_PROGRAM ((uint8_t)2U)
 
@@ -43,6 +43,8 @@ extern "C"
 
 #define EBPFPROTOCOL____OP_LOAD_NATIVE_MODULE ((uint8_t)31U)
 
+#define EBPFPROTOCOL____OP_LOAD_NATIVE_PROGRAMS ((uint8_t)32U)
+
 #define EBPFPROTOCOL____OP_PROGRAM_TEST_RUN ((uint8_t)33U)
 
 #define EBPFPROTOCOL____OP_MAP_UPDATE_ELEMENT_BATCH ((uint8_t)34U)
@@ -56,12 +58,6 @@ extern "C"
 #define EBPFPROTOCOL____OP_SET_NAMESPACE ((uint8_t)46U)
 
 #define EBPFPROTOCOL____OP_GET_NAMESPACE ((uint8_t)47U)
-
-#define EBPFPROTOCOL____OP_DELETE_PINNING_IF_MATCHES ((uint8_t)48U)
-
-#define EBPFPROTOCOL____OP_LOAD_NATIVE_PROGRAMS_EX ((uint8_t)49U)
-
-#define EBPFPROTOCOL____OP_UPDATE_PINNING_EX ((uint8_t)50U)
 
 #define EBPFPROTOCOL____EBPF_CODE_TYPE_MAX ((uint8_t)3U)
 

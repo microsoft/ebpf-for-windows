@@ -356,7 +356,7 @@ bpf_program__pin(struct bpf_program* prog, const char* path)
         return libbpf_err(-EINVAL);
     }
 
-    result = ebpf_object_pin_with_cookie(prog->fd, path, &prog->pin_cookie);
+    result = ebpf_object_pin(prog->fd, path);
     if (result) {
         return libbpf_result_err(result);
     }
@@ -437,7 +437,7 @@ err_unpin_programs:
             }
         }
 
-        ebpf_object_unpin_if_matches_cleanup(prog->fd, buf, prog->pin_cookie);
+        ebpf_object_unpin_cleanup(buf);
     }
     return err;
 }

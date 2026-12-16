@@ -1648,14 +1648,6 @@ ebpf_free_string(_In_opt_ _Post_invalid_ const char* error_message) noexcept
 _Must_inspect_result_ ebpf_result_t
 ebpf_object_pin(fd_t fd, _In_z_ const char* path) NO_EXCEPT_TRY
 {
-    uint64_t cookie;
-    return ebpf_object_pin_with_cookie(fd, path, &cookie);
-}
-CATCH_NO_MEMORY_EBPF_RESULT
-
-ebpf_result_t
-ebpf_object_pin_with_cookie(fd_t fd, _In_z_ const char* path, _Out_ uint64_t* cookie) NO_EXCEPT_TRY
-{
     ebpf_api_namespace_guard namespace_guard;
     EBPF_LOG_ENTRY();
     ebpf_result_t result = EBPF_SUCCESS;
@@ -1688,24 +1680,14 @@ ebpf_object_pin_with_cookie(fd_t fd, _In_z_ const char* path, _Out_ uint64_t* co
     ebpf_protocol_buffer_t request_buffer(request_buffer_size);
     auto request = reinterpret_cast<ebpf_operation_update_pinning_request_t*>(request_buffer.data());
 
-    request->header.id = ebpf_operation_id_t::EBPF_OPERATION_UPDATE_PINNING_EX;
+    request->header.id = ebpf_operation_id_t::EBPF_OPERATION_UPDATE_PINNING;
     result = ebpf_safe_size_t_to_uint16(request_buffer.size(), &request->header.length);
     if (result != EBPF_SUCCESS) {
         EBPF_RETURN_RESULT(result);
     }
     request->handle = handle;
     std::copy(canonical_path, canonical_path + path_length, request->path);
-    ebpf_operation_update_pinning_ex_reply_t reply{};
-    result = win32_error_code_to_ebpf_result(invoke_ioctl(request_buffer, reply));
-    if (result == EBPF_SUCCESS) {
-        if (reply.header.length != sizeof(reply) || reply.header.id != EBPF_OPERATION_UPDATE_PINNING_EX ||
-            reply.pin_cookie == 0) {
-            EBPF_RETURN_RESULT(EBPF_INVALID_ARGUMENT);
-        }
-        *cookie = reply.pin_cookie;
-    }
-
-    EBPF_RETURN_RESULT(result);
+    EBPF_RETURN_RESULT(win32_error_code_to_ebpf_result(invoke_ioctl(request_buffer)));
 }
 CATCH_NO_MEMORY_EBPF_RESULT
 
@@ -1744,49 +1726,12 @@ ebpf_object_unpin(_In_z_ const char* path) NO_EXCEPT_TRY
 }
 CATCH_NO_MEMORY_EBPF_RESULT
 
-static ebpf_result_t
-_ebpf_object_unpin_handle_if_matches(ebpf_handle_t handle, _In_z_ const char* path, uint64_t cookie) NO_EXCEPT_TRY
-{
-    ebpf_api_namespace_guard namespace_guard;
-    char canonical_path[MAX_PATH];
-    if (path == nullptr || ebpf_canonicalize_path(canonical_path, sizeof(canonical_path), path) != ERROR_SUCCESS) {
-        return EBPF_INVALID_ARGUMENT;
-    }
-    if (handle == ebpf_handle_invalid) {
-        return EBPF_INVALID_FD;
-    }
-    size_t length = strlen(canonical_path);
-    alignas(ebpf_operation_delete_pinning_if_matches_request_t)
-        std::array<uint8_t, offsetof(ebpf_operation_delete_pinning_if_matches_request_t, path) + MAX_PATH>
-            buffer{};
-    auto request = reinterpret_cast<ebpf_operation_delete_pinning_if_matches_request_t*>(buffer.data());
-    request->header.id = EBPF_OPERATION_DELETE_PINNING_IF_MATCHES;
-    ebpf_result_t result = ebpf_safe_size_t_to_uint16(
-        offsetof(ebpf_operation_delete_pinning_if_matches_request_t, path) + length, &request->header.length);
-    if (result != EBPF_SUCCESS) {
-        return result;
-    }
-    request->handle = handle;
-    request->pin_cookie = cookie;
-    std::copy(canonical_path, canonical_path + length, request->path);
-    ebpf_protocol_buffer_t bytes(buffer.begin(), buffer.begin() + request->header.length);
-    return win32_error_code_to_ebpf_result(invoke_ioctl(bytes));
-}
-CATCH_NO_MEMORY_EBPF_RESULT
-
-ebpf_result_t
-ebpf_object_unpin_if_matches(fd_t expected_fd, _In_z_ const char* path, uint64_t cookie) noexcept
-{
-    return _ebpf_object_unpin_handle_if_matches(_get_handle_from_file_descriptor(expected_fd), path, cookie);
-}
-
 struct ebpf_native_pin_rollback
 {
     std::array<char, EBPF_MAX_PIN_PATH_LENGTH> path{};
     ebpf_handle_t handle = ebpf_handle_invalid;
     GUID namespace_id{};
     uint8_t ownership = EBPF_NATIVE_MAP_PIN_NONE;
-    uint64_t cookie = 0;
 };
 
 static ebpf_result_t
@@ -1813,7 +1758,7 @@ _ebpf_rollback_native_pins(const std::vector<ebpf_native_pin_rollback>& rollback
         if (pin.ownership != EBPF_NATIVE_MAP_PIN_CREATED || pin.handle == ebpf_handle_invalid || pin.path[0] == 0) {
             continue;
         }
-        ebpf_result_t result = _ebpf_object_unpin_handle_if_matches(pin.handle, pin.path.data(), pin.cookie);
+        ebpf_result_t result = ebpf_object_unpin(pin.path.data());
         if (result != EBPF_SUCCESS && result != EBPF_KEY_NOT_FOUND) {
             EBPF_LOG_MESSAGE_UINT64(
                 EBPF_TRACELOG_LEVEL_ERROR, EBPF_TRACELOG_KEYWORD_API, "Native pin rollback failed", result);
@@ -1822,12 +1767,11 @@ _ebpf_rollback_native_pins(const std::vector<ebpf_native_pin_rollback>& rollback
 }
 
 void
-ebpf_object_unpin_if_matches_cleanup(fd_t expected_fd, _In_z_ const char* path, uint64_t cookie) noexcept
+ebpf_object_unpin_cleanup(_In_z_ const char* path) noexcept
 {
-    ebpf_result_t result = ebpf_object_unpin_if_matches(expected_fd, path, cookie);
+    ebpf_result_t result = ebpf_object_unpin(path);
     if (result != EBPF_SUCCESS && result != EBPF_OBJECT_NOT_FOUND && result != EBPF_KEY_NOT_FOUND) {
-        EBPF_LOG_MESSAGE_UINT64(
-            EBPF_TRACELOG_LEVEL_ERROR, EBPF_TRACELOG_KEYWORD_API, "Conditional pin rollback failed", result);
+        EBPF_LOG_MESSAGE_UINT64(EBPF_TRACELOG_LEVEL_ERROR, EBPF_TRACELOG_KEYWORD_API, "Pin rollback failed", result);
     }
 }
 
@@ -1869,7 +1813,7 @@ ebpf_map_pin(_In_ struct bpf_map* map, _In_opt_z_ const char* path) NO_EXCEPT_TR
     }
     assert(map->map_handle != ebpf_handle_invalid);
     assert(map->map_fd > 0);
-    result = ebpf_object_pin_with_cookie(map->map_fd, map->pin_path, &map->pin_cookie);
+    result = ebpf_object_pin(map->map_fd, map->pin_path);
     if (result == EBPF_SUCCESS) {
         map->pinned = true;
         map->pinned_namespace = namespace_id;
@@ -2955,7 +2899,6 @@ _initialize_ebpf_object_native(
             strcmp(configured_path, rollback[index].path.data()) == 0;
         object.maps[index]->reused = rollback[index].ownership == EBPF_NATIVE_MAP_PIN_REUSED;
         object.maps[index]->pinned_namespace = namespace_id;
-        object.maps[index]->pin_cookie = rollback[index].cookie;
     }
 
     result = _initialize_ebpf_maps_native(count_of_maps, map_handles, object.maps);
@@ -3013,7 +2956,7 @@ Exit:
             // Another load may have reused automatic pins after the kernel published them.
             if (map->pinned && map->map_definition.pinning != LIBBPF_PIN_BY_NAME) {
                 // Initialization can fail before this map has a user-mode fd.
-                ebpf_object_unpin_if_matches_cleanup(map->map_fd, map->pin_path, map->pin_cookie);
+                ebpf_object_unpin_cleanup(map->pin_path);
             }
         }
         _ebpf_rollback_native_pins(rollback);
@@ -4048,7 +3991,7 @@ _Requires_lock_not_held_(_ebpf_state_mutex) static ebpf_result_t
         // Unpin all the maps which have been auto-pinned above.
         for (auto& map : object->maps) {
             if (map->pin_path && map->pinned && !map->reused) {
-                ebpf_object_unpin_if_matches_cleanup(map->map_fd, map->pin_path, map->pin_cookie);
+                ebpf_object_unpin_cleanup(map->pin_path);
                 map->pinned = false;
             }
         }
@@ -4334,7 +4277,7 @@ Done:
     if (result != EBPF_SUCCESS) {
         for (auto map : object->maps) {
             if (map->pinned && !map->reused && map->pin_path) {
-                ebpf_object_unpin_if_matches_cleanup(map->map_fd, map->pin_path, map->pin_cookie);
+                ebpf_object_unpin_cleanup(map->pin_path);
                 map->pinned = false;
             }
         }
@@ -4524,7 +4467,7 @@ _load_native_programs(
     size_t pin_root_path_size = pin_root_path ? strlen(pin_root_path) : 0;
     size_t request_size = 0;
     uint16_t reply_size = 0;
-    size_t legacy_buffer_size = 0;
+    size_t handles_reply_size = 0;
     size_t receipt_bytes = 0;
     uint32_t actual_reply_size = 0;
     auto invoke_native = [&]() -> uint32_t {
@@ -4578,8 +4521,8 @@ _load_native_programs(
     if (result != EBPF_SUCCESS) {
         goto Done;
     }
-    legacy_buffer_size = buffer_size;
-    result = ebpf_safe_size_t_multiply(count_of_maps, 1 + sizeof(uint64_t), &receipt_bytes);
+    handles_reply_size = buffer_size;
+    result = ebpf_safe_size_t_multiply(count_of_maps, sizeof(uint8_t), &receipt_bytes);
     if (result == EBPF_SUCCESS) {
         result = ebpf_safe_size_t_add(buffer_size, receipt_bytes, &buffer_size);
     }
@@ -4623,7 +4566,7 @@ _load_native_programs(
 
     request = reinterpret_cast<ebpf_operation_load_native_programs_request_t*>(request_buffer.data());
     reply = reinterpret_cast<ebpf_operation_load_native_programs_reply_t*>(reply_buffer.data());
-    request->header.id = ebpf_operation_id_t::EBPF_OPERATION_LOAD_NATIVE_PROGRAMS_EX;
+    request->header.id = ebpf_operation_id_t::EBPF_OPERATION_LOAD_NATIVE_PROGRAMS;
     result = ebpf_safe_size_t_to_uint16(request_size, &request->header.length);
     if (result != EBPF_SUCCESS) {
         goto Done;
@@ -4643,7 +4586,7 @@ _load_native_programs(
         goto Done;
     }
 
-    if (actual_reply_size < legacy_buffer_size || reply->map_handle_count != count_of_maps ||
+    if (actual_reply_size < handles_reply_size || reply->map_handle_count != count_of_maps ||
         reply->program_handle_count != count_of_programs) {
         result = EBPF_FAILED;
         EBPF_LOG_MESSAGE(
@@ -4668,16 +4611,12 @@ _load_native_programs(
         rollback[index].handle = (*map_handles)[index];
         rollback[index].namespace_id = *namespace_id;
         uint8_t ownership = reply->data[handles_size + index];
-        uint64_t cookie;
-        memcpy(&cookie, reply->data + handles_size + count_of_maps + index * sizeof(cookie), sizeof(cookie));
-        if ((ownership != EBPF_NATIVE_MAP_PIN_NONE && ownership != EBPF_NATIVE_MAP_PIN_CREATED &&
-             ownership != EBPF_NATIVE_MAP_PIN_REUSED) ||
-            ((ownership == EBPF_NATIVE_MAP_PIN_CREATED) != (cookie != 0))) {
+        if (ownership != EBPF_NATIVE_MAP_PIN_NONE && ownership != EBPF_NATIVE_MAP_PIN_CREATED &&
+            ownership != EBPF_NATIVE_MAP_PIN_REUSED) {
             result = EBPF_INVALID_ARGUMENT;
             continue;
         }
         rollback[index].ownership = ownership;
-        rollback[index].cookie = cookie;
     }
     if (result != EBPF_SUCCESS) {
         goto Done;

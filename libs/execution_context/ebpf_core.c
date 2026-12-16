@@ -657,10 +657,7 @@ _ebpf_core_protocol_load_native_programs(
     size_t required_reply_length = 0;
     size_t map_handles_size = 0;
     size_t program_handles_size = 0;
-    uint8_t* map_reused = NULL;
     uint8_t* map_pin_ownership = NULL;
-    uint64_t* map_pin_cookies = NULL;
-    const bool extended = request->header.id == EBPF_OPERATION_LOAD_NATIVE_PROGRAMS_EX;
     size_t pin_root_path_length = 0;
     char pin_root_path[EBPF_MAX_PIN_PATH_LENGTH];
 
@@ -726,9 +723,9 @@ _ebpf_core_protocol_load_native_programs(
         goto Done;
     }
 
-    if (extended) {
+    {
         size_t receipt_bytes = 0;
-        result = ebpf_safe_size_t_multiply(count_of_map_handles, 1 + sizeof(uint64_t), &receipt_bytes);
+        result = ebpf_safe_size_t_multiply(count_of_map_handles, sizeof(uint8_t), &receipt_bytes);
         if (result == EBPF_SUCCESS) {
             result = ebpf_safe_size_t_add(required_reply_length, receipt_bytes, &required_reply_length);
         }
@@ -744,11 +741,6 @@ _ebpf_core_protocol_load_native_programs(
         goto Done;
     }
 
-    // Legacy callers allocate only the handle arrays. Emit reuse status only if the entire tail fits.
-    if (!extended && count_of_map_handles > 0 && reply_length - required_reply_length >= count_of_map_handles) {
-        map_reused = (uint8_t*)reply + required_reply_length;
-    }
-
     if (count_of_map_handles) {
         size_t map_handles_length = 0;
         result = ebpf_safe_size_t_multiply(sizeof(ebpf_handle_t), count_of_map_handles, &map_handles_length);
@@ -760,13 +752,10 @@ _ebpf_core_protocol_load_native_programs(
             result = EBPF_NO_MEMORY;
             goto Done;
         }
-        if (extended) {
-            map_pin_ownership = ebpf_allocate_with_tag(count_of_map_handles, EBPF_POOL_TAG_CORE);
-            map_pin_cookies = ebpf_allocate_with_tag(map_handles_length, EBPF_POOL_TAG_CORE);
-            if (map_pin_ownership == NULL || map_pin_cookies == NULL) {
-                result = EBPF_NO_MEMORY;
-                goto Done;
-            }
+        map_pin_ownership = ebpf_allocate_with_tag(count_of_map_handles, EBPF_POOL_TAG_CORE);
+        if (map_pin_ownership == NULL) {
+            result = EBPF_NO_MEMORY;
+            goto Done;
         }
     }
 
@@ -789,11 +778,9 @@ _ebpf_core_protocol_load_native_programs(
         (pin_root_path_length > 0) ? pin_root_path : NULL,
         count_of_map_handles,
         map_handles,
-        map_reused,
         count_of_program_handles,
         program_handles,
-        map_pin_ownership,
-        map_pin_cookies);
+        map_pin_ownership);
     if (result != EBPF_SUCCESS) {
         goto Done;
     }
@@ -807,46 +794,21 @@ _ebpf_core_protocol_load_native_programs(
     if (program_handles) {
         memcpy(reply->data + map_handles_size, program_handles, program_handles_size);
     }
-    if (map_reused != NULL && reply_length - required_reply_length - count_of_map_handles >= sizeof(uint32_t)) {
-        uint32_t marker = EBPF_NATIVE_MAP_REUSE_STATUS_PRESENT;
-        memcpy(map_reused + count_of_map_handles, &marker, sizeof(marker));
-    }
     if (map_pin_ownership != NULL) {
         memcpy(reply->data + map_handles_size + program_handles_size, map_pin_ownership, count_of_map_handles);
     }
-    if (extended) {
-        if (count_of_map_handles != 0) {
-            memcpy(
-                reply->data + map_handles_size + program_handles_size + count_of_map_handles,
-                map_pin_cookies,
-                count_of_map_handles * sizeof(uint64_t));
-        }
-        memcpy(
-            reply->data + map_handles_size + program_handles_size + count_of_map_handles * (1 + sizeof(uint64_t)),
-            &context->namespace_id,
-            sizeof(GUID));
-    }
-    if (extended) {
-        reply->header.length = (uint16_t)required_reply_length;
-    }
+    memcpy(
+        reply->data + map_handles_size + program_handles_size + count_of_map_handles,
+        &context->namespace_id,
+        sizeof(GUID));
+    reply->header.length = (uint16_t)required_reply_length;
 
 Done:
     ebpf_free(map_handles);
     ebpf_free(program_handles);
     ebpf_free(map_pin_ownership);
-    ebpf_free(map_pin_cookies);
 
     EBPF_RETURN_RESULT(result);
-}
-
-static ebpf_result_t
-_ebpf_core_protocol_load_native_programs_ex(
-    _In_ const ebpf_request_context_t* context,
-    _In_ const ebpf_operation_load_native_programs_ex_request_t* request,
-    _Inout_updates_bytes_(reply_length) ebpf_operation_load_native_programs_ex_reply_t* reply,
-    uint16_t reply_length)
-{
-    return _ebpf_core_protocol_load_native_programs(context, request, reply, reply_length);
 }
 
 static ebpf_result_t
@@ -1471,7 +1433,7 @@ Done:
 
 static ebpf_result_t
 _ebpf_core_protocol_update_pinning(
-    _In_ const ebpf_request_context_t* context, _In_ const struct _ebpf_operation_update_map_pinning_request* request)
+    _In_ const ebpf_request_context_t* context, _In_ const ebpf_operation_update_pinning_request_t* request)
 {
     EBPF_LOG_ENTRY();
     size_t path_length;
@@ -3167,62 +3129,6 @@ _ebpf_core_protocol_get_namespace(
     return EBPF_SUCCESS;
 }
 
-static ebpf_result_t
-_ebpf_core_protocol_delete_pinning_if_matches(
-    _In_ const ebpf_request_context_t* context, _In_ const ebpf_operation_delete_pinning_if_matches_request_t* request)
-{
-    UNREFERENCED_PARAMETER(context);
-    const size_t offset = EBPF_OFFSET_OF(ebpf_operation_delete_pinning_if_matches_request_t, path);
-    if (request->header.length <= offset) {
-        EBPF_RETURN_RESULT(EBPF_INVALID_ARGUMENT);
-    }
-    const cxplat_utf8_string_t path = {(uint8_t*)request->path, request->header.length - offset};
-    return ebpf_core_delete_pinning_with_cookie(request->handle, &path, request->pin_cookie);
-}
-
-_Must_inspect_result_ ebpf_result_t
-ebpf_core_insert_pinning(
-    _In_ const GUID* namespace_id, ebpf_handle_t handle, _In_ const cxplat_utf8_string_t* path, _Out_ uint64_t* cookie)
-{
-    ebpf_core_object_t* object = NULL;
-    ebpf_result_t result = EBPF_OBJECT_REFERENCE_BY_HANDLE(handle, EBPF_OBJECT_UNKNOWN, &object);
-    if (result == EBPF_SUCCESS) {
-        result =
-            ebpf_pinning_table_insert_with_cookie(_ebpf_core_map_pinning_table, namespace_id, path, object, cookie);
-    }
-    EBPF_OBJECT_RELEASE_REFERENCE(object);
-    return result;
-}
-
-_Must_inspect_result_ ebpf_result_t
-ebpf_core_delete_pinning_with_cookie(ebpf_handle_t handle, _In_ const cxplat_utf8_string_t* path, uint64_t cookie)
-{
-    ebpf_core_object_t* object = NULL;
-    ebpf_result_t result = EBPF_OBJECT_REFERENCE_BY_HANDLE(handle, EBPF_OBJECT_UNKNOWN, &object);
-    if (result == EBPF_SUCCESS) {
-        result = ebpf_pinning_table_delete_with_cookie(
-            _ebpf_core_map_pinning_table, &object->namespace_id, path, object, cookie);
-    }
-    EBPF_OBJECT_RELEASE_REFERENCE(object);
-    return result;
-}
-
-static ebpf_result_t
-_ebpf_core_protocol_update_pinning_ex(
-    _In_ const ebpf_request_context_t* context,
-    _In_ const ebpf_operation_update_pinning_ex_request_t* request,
-    _Out_ ebpf_operation_update_pinning_ex_reply_t* reply)
-{
-    const size_t offset = EBPF_OFFSET_OF(ebpf_operation_update_pinning_ex_request_t, path);
-    const cxplat_utf8_string_t path = {(uint8_t*)request->path, request->header.length - offset};
-    uint64_t cookie;
-    ebpf_result_t result = ebpf_core_insert_pinning(&context->namespace_id, request->handle, &path, &cookie);
-    if (result == EBPF_SUCCESS) {
-        reply->pin_cookie = cookie;
-    }
-    return result;
-}
-
 static ebpf_protocol_handler_t _ebpf_protocol_handlers[] = {
 #if !defined(CONFIG_BPF_JIT_DISABLED)
     DECLARE_NON_STATIC_PROTOCOL_HANDLER_VARIABLE_REQUEST_VARIABLE_REPLY(
@@ -3302,15 +3208,10 @@ static ebpf_protocol_handler_t _ebpf_protocol_handlers[] = {
     DECLARE_PROTOCOL_HANDLER_FIXED_REQUEST_NO_REPLY(set_namespace, PROTOCOL_ALL_MODES | PROTOCOL_PRIVILEGED_OPERATION),
     DECLARE_PROTOCOL_HANDLER_FIXED_REQUEST_FIXED_REPLY(
         get_namespace, PROTOCOL_ALL_MODES | PROTOCOL_PRIVILEGED_OPERATION),
-    DECLARE_PROTOCOL_HANDLER_VARIABLE_REQUEST_NO_REPLY(
-        delete_pinning_if_matches, path, PROTOCOL_ALL_MODES | PROTOCOL_PRIVILEGED_OPERATION),
-    DECLARE_PROTOCOL_HANDLER_VARIABLE_REQUEST_VARIABLE_REPLY(
-        load_native_programs_ex, pin_root_path, data, PROTOCOL_NATIVE_MODE),
-    DECLARE_PROTOCOL_HANDLER_VARIABLE_REQUEST_FIXED_REPLY(update_pinning_ex, path, PROTOCOL_ALL_MODES),
 };
 
 static_assert(
-    EBPF_COUNT_OF(_ebpf_protocol_handlers) == EBPF_OPERATION_UPDATE_PINNING_EX + 1,
+    EBPF_COUNT_OF(_ebpf_protocol_handlers) == EBPF_OPERATION_GET_NAMESPACE + 1,
     "Every protocol operation must have a dispatch entry");
 
 _Must_inspect_result_ ebpf_result_t

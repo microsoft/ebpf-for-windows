@@ -142,7 +142,14 @@ test_ioctl_load_native_programs(
     if (result != EBPF_SUCCESS) {
         EBPF_RETURN_ERROR(ERROR_ARITHMETIC_OVERFLOW);
     }
-    result = ebpf_safe_size_t_add(buffer_size, count_of_maps, &buffer_size);
+    size_t receipt_bytes = 0;
+    result = ebpf_safe_size_t_multiply(count_of_maps, sizeof(uint8_t), &receipt_bytes);
+    if (result == EBPF_SUCCESS) {
+        result = ebpf_safe_size_t_add(buffer_size, receipt_bytes, &buffer_size);
+    }
+    if (result == EBPF_SUCCESS) {
+        result = ebpf_safe_size_t_add(buffer_size, sizeof(GUID), &buffer_size);
+    }
     if (result != EBPF_SUCCESS) {
         EBPF_RETURN_ERROR(ERROR_ARITHMETIC_OVERFLOW);
     }

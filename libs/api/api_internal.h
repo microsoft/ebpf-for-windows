@@ -26,14 +26,8 @@ class ebpf_api_namespace_guard
 ebpf_result_t
 ebpf_get_namespace_for_pin(_Out_ GUID* namespace_id) noexcept;
 
-ebpf_result_t
-ebpf_object_pin_with_cookie(fd_t fd, _In_z_ const char* path, _Out_ uint64_t* cookie) noexcept;
-
-ebpf_result_t
-ebpf_object_unpin_if_matches(fd_t expected_fd, _In_z_ const char* path, uint64_t cookie) noexcept;
-
 void
-ebpf_object_unpin_if_matches_cleanup(fd_t expected_fd, _In_z_ const char* path, uint64_t cookie) noexcept;
+ebpf_object_unpin_cleanup(_In_z_ const char* path) noexcept;
 
 typedef struct _ebpf_map_subscription ebpf_map_subscription_t;
 
@@ -54,7 +48,6 @@ typedef struct bpf_program
     fd_t fd;
     bool autoload;
     bool pinned;
-    uint64_t pin_cookie;
     const char* log_buffer;
     uint32_t log_buffer_size;
     uint64_t flags;
@@ -86,7 +79,6 @@ typedef struct bpf_map
     char* pin_path;
     bool pinned;
     GUID pinned_namespace;
-    uint64_t pin_cookie;
     // Whether this map is newly created or reused
     // from an existing map.
     bool reused;

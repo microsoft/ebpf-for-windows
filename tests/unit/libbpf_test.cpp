@@ -4234,8 +4234,7 @@ TEST_CASE("native load rejects kernel counts that disagree with metadata", "[lib
                                     DWORD* bytes_returned,
                                     OVERLAPPED* overlapped) -> BOOL {
         auto* request = static_cast<ebpf_operation_header_t*>(input);
-        if (input != nullptr && input_size >= sizeof(*request) &&
-            request->id == EBPF_OPERATION_LOAD_NATIVE_PROGRAMS_EX) {
+        if (input != nullptr && input_size >= sizeof(*request) && request->id == EBPF_OPERATION_LOAD_NATIVE_PROGRAMS) {
             programs_requested = true;
             SetLastError(ERROR_ACCESS_DENIED);
             return FALSE;

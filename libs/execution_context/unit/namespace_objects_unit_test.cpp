@@ -519,38 +519,6 @@ TEST_CASE("namespace composite pins and conditional rollback", "[namespace][name
     REQUIRE(freed == 4);
 }
 
-TEST_CASE(
-    "namespace insertion cookie exhaustion does not publish or reuse an insertion", "[namespace][namespace_objects]")
-{
-    std::atomic<size_t> freed = 0;
-    {
-        _ebpf_core_initializer core;
-        core.initialize();
-        namespace_epoch epoch;
-        auto table = make_pin_table();
-        auto object = make_object(namespace_a, EBPF_OBJECT_MAP, freed);
-        cxplat_utf8_string_t path = CXPLAT_UTF8_STRING_FROM_CONST_STRING("cookie/exhaustion");
-        ebpf_pinning_table_test_set_cookie_counter(table.get(), UINT64_MAX - 1);
-        uint64_t cookie = 0;
-        REQUIRE(
-            ebpf_pinning_table_insert_with_cookie(table.get(), &namespace_a, &path, object.get(), &cookie) ==
-            EBPF_SUCCESS);
-        REQUIRE(cookie == UINT64_MAX);
-        REQUIRE(
-            ebpf_pinning_table_delete_with_cookie(table.get(), &namespace_a, &path, object.get(), cookie) ==
-            EBPF_SUCCESS);
-        uint64_t unchanged = 42;
-        REQUIRE(
-            ebpf_pinning_table_insert_with_cookie(table.get(), &namespace_a, &path, object.get(), &unchanged) ==
-            EBPF_ARITHMETIC_OVERFLOW);
-        REQUIRE(unchanged == 42);
-        ebpf_core_object_t* found = nullptr;
-        REQUIRE(ebpf_pinning_table_find(table.get(), &namespace_a, &path, &found) == EBPF_KEY_NOT_FOUND);
-        REQUIRE(object->pinned_path_count == 0);
-    }
-    REQUIRE(freed == 1);
-}
-
 TEST_CASE("namespace pending query completion races a borrowed cancellation context", "[namespace][namespace_objects]")
 {
     _ebpf_core_initializer core;

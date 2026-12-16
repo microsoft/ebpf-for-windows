@@ -30,8 +30,4 @@ ebpf_object_test_set_callback(_In_opt_ ebpf_object_test_callback_t callback, _In
 bool
 ebpf_object_test_invoke(ebpf_object_test_point_t point, _In_opt_ const ebpf_core_object_t* object);
 
-struct _ebpf_pinning_table;
-void
-ebpf_pinning_table_test_set_cookie_counter(_Inout_ struct _ebpf_pinning_table* table, uint64_t value);
-
 CXPLAT_EXTERN_C_END

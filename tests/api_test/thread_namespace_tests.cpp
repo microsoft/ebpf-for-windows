@@ -1010,28 +1010,6 @@ TEST_CASE(
     REQUIRE(selected_namespace() == default_namespace);
 }
 
-TEST_CASE("thread namespace insertion receipts survive same-object ABA", "[namespace][thread_namespace]")
-{
-    namespace_fixture fixture;
-    REQUIRE(ebpf_set_thread_namespace(&namespace_a) == EBPF_SUCCESS);
-    namespace_fd map(create_map());
-    namespace_fd other(create_map());
-    bool same_object = GENERATE(true, false);
-    int replacement_fd = same_object ? map.value : other.value;
-    uint64_t original = 0, replacement = 0;
-    REQUIRE(ebpf_object_pin_with_cookie(map.value, pin_path, &original) == EBPF_SUCCESS);
-    REQUIRE(ebpf_object_unpin(pin_path) == EBPF_SUCCESS);
-    REQUIRE(ebpf_object_pin_with_cookie(replacement_fd, pin_path, &replacement) == EBPF_SUCCESS);
-    REQUIRE(original != replacement);
-    REQUIRE(ebpf_set_thread_namespace(&namespace_b) == EBPF_SUCCESS);
-    REQUIRE(ebpf_object_unpin_if_matches(map.value, pin_path, original) == EBPF_KEY_NOT_FOUND);
-    REQUIRE(ebpf_set_thread_namespace(&namespace_a) == EBPF_SUCCESS);
-    namespace_fd still_pinned(bpf_obj_get(pin_path));
-    REQUIRE(still_pinned.value > 0);
-    REQUIRE(map_id(still_pinned.value) == map_id(replacement_fd));
-    REQUIRE(ebpf_object_unpin_if_matches(replacement_fd, pin_path, replacement) == EBPF_SUCCESS);
-}
-
 TEST_CASE(
     "thread namespace native client failure preserves reused pins and removes owned pins",
     "[namespace][thread_namespace][native]")
@@ -1077,7 +1055,7 @@ TEST_CASE(
                 return FALSE;
             }
             auto result = override.original(handle, code, input, input_size, output, output_size, returned, overlapped);
-            if (id == EBPF_OPERATION_LOAD_NATIVE_PROGRAMS_EX && result) {
+            if (id == EBPF_OPERATION_LOAD_NATIVE_PROGRAMS && result) {
                 kernel_loaded = true;
             }
             return result;

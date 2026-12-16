@@ -3372,7 +3372,7 @@ TEST_CASE("load_native_program_negative3", "[end-to-end]")
             &provider_module_id, nullptr, MAP_COUNT, map_handles, PROGRAM_COUNT, program_handles) != ERROR_SUCCESS);
 }
 
-TEST_CASE("load_native_program_reply_compatibility", "[end_to_end][native]")
+TEST_CASE("load_native_program_reply_namespace_and_pin_status", "[end_to_end][native]")
 {
     _test_helper_end_to_end test_helper;
     test_helper.initialize();
@@ -3406,11 +3406,29 @@ TEST_CASE("load_native_program_reply_compatibility", "[end_to_end][native]")
     request->module_id = provider_module_id;
 
     const size_t handles_size = (count_of_maps + count_of_programs) * sizeof(ebpf_handle_t);
-    const size_t legacy_reply_size = offsetof(ebpf_operation_load_native_programs_reply_t, data) + handles_size;
-    const size_t extra_reply_bytes =
-        GENERATE(size_t{0}, size_t{1}, size_t{2}, size_t{3}, size_t{5}, size_t{6}, size_t{7});
+    const size_t handles_reply_size = offsetof(ebpf_operation_load_native_programs_reply_t, data) + handles_size;
+    const size_t receipt_bytes = count_of_maps;
+    const size_t required_reply_size = handles_reply_size + receipt_bytes + sizeof(GUID);
     const bool direct_dispatch = GENERATE(false, true);
-    const size_t reply_length = legacy_reply_size + extra_reply_bytes;
+    for (size_t short_length : {handles_reply_size, required_reply_size - 1}) {
+        ebpf_protocol_buffer_t short_reply(short_length);
+        if (direct_dispatch) {
+            ebpf_request_context_t scope{};
+            REQUIRE(
+                ebpf_core_invoke_protocol_handler(
+                    &scope,
+                    EBPF_OPERATION_LOAD_NATIVE_PROGRAMS,
+                    request_buffer.data(),
+                    static_cast<uint16_t>(request_buffer.size()),
+                    short_reply.data(),
+                    static_cast<uint16_t>(short_reply.size()),
+                    nullptr,
+                    nullptr) == EBPF_INVALID_ARGUMENT);
+        } else {
+            REQUIRE(invoke_ioctl(request_buffer, short_reply) == ERROR_INVALID_PARAMETER);
+        }
+    }
+    const size_t reply_length = required_reply_size + GENERATE(size_t{0}, size_t{7});
     ebpf_protocol_buffer_t reply_buffer(reply_length + (direct_dispatch ? 1 : 0), 0xa5);
     if (direct_dispatch) {
         ebpf_request_context_t scope{};
@@ -3431,6 +3449,7 @@ TEST_CASE("load_native_program_reply_compatibility", "[end_to_end][native]")
     auto* reply = reinterpret_cast<ebpf_operation_load_native_programs_reply_t*>(reply_buffer.data());
     REQUIRE(reply->map_handle_count == count_of_maps);
     REQUIRE(reply->program_handle_count == count_of_programs);
+    REQUIRE(reply->header.length == required_reply_size);
 
     for (size_t i = 0; i < count_of_maps; i++) {
         _test_handle_helper map_handle;
@@ -3450,17 +3469,12 @@ TEST_CASE("load_native_program_reply_compatibility", "[end_to_end][native]")
     REQUIRE(ebpf_object_get_info(*program_handle.get_handle_pointer(), &info, &info_size, nullptr) == EBPF_SUCCESS);
     REQUIRE(info.id != EBPF_ID_NONE);
 
-    const bool marker_present = extra_reply_bytes >= count_of_maps + sizeof(uint32_t);
-    uint32_t marker = EBPF_NATIVE_MAP_REUSE_STATUS_PRESENT;
-    const auto* marker_bytes = reinterpret_cast<const uint8_t*>(&marker);
-    // Direct dispatch leaves unused bytes untouched; the buffered IOCTL zero-initializes them.
-    for (size_t i = 0; i < extra_reply_bytes; i++) {
-        uint8_t expected = (extra_reply_bytes >= count_of_maps && i < count_of_maps) || !direct_dispatch ? 0 : 0xa5;
-        if (marker_present && i >= count_of_maps && i < count_of_maps + sizeof(marker)) {
-            expected = marker_bytes[i - count_of_maps];
-        }
-        REQUIRE(reply_buffer[legacy_reply_size + i] == expected);
+    for (size_t i = 0; i < count_of_maps; i++) {
+        REQUIRE(reply->data[handles_size + i] == EBPF_NATIVE_MAP_PIN_NONE);
     }
+    GUID creation_namespace;
+    memcpy(&creation_namespace, reply->data + handles_size + receipt_bytes, sizeof(creation_namespace));
+    REQUIRE(IsEqualGUID(creation_namespace, GUID_NULL));
     Platform::_delete_service(service_handle);
 }
 
