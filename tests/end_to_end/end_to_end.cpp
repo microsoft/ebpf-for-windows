@@ -2525,21 +2525,22 @@ _link_set_legacy_mode_idempotent(ebpf_execution_type_t execution_type)
     program_info_provider_t sample_program_info;
     REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_SAMPLE) == EBPF_SUCCESS);
 
-    const char* file_name = (execution_type == EBPF_EXECUTION_NATIVE ? "test_sample_ebpf_um.dll" : "bpf.o");
-    const char* program_name = (execution_type == EBPF_EXECUTION_NATIVE ? "test_program_entry" : "func");
+    const char* file_name =
+        (execution_type == EBPF_EXECUTION_NATIVE ? "test_sample_ebpf_um.dll" : "test_sample_ebpf.o");
 
     struct bpf_object* object = bpf_object__open(file_name);
     REQUIRE(object != nullptr);
     bpf_object_ptr object_ptr(object);
+    REQUIRE(ebpf_object_set_execution_type(object, execution_type) == EBPF_SUCCESS);
     REQUIRE(bpf_object__load(object) == 0);
 
-    struct bpf_program* program = bpf_object__find_program_by_name(object, program_name);
+    struct bpf_program* program = bpf_object__find_program_by_name(object, "test_program_entry");
     REQUIRE(program != nullptr);
     fd_t program_fd = bpf_program__fd(program);
     REQUIRE(program_fd > 0);
 
-    // Attach and get a link back (non-legacy mode).
-    bpf_link* link = nullptr;
+    // Attach and get a link back (non-legacy mode). Use bpf_link_ptr for RAII cleanup on assertion failure.
+    bpf_link_ptr link;
     REQUIRE(hook.attach_link(program_fd, nullptr, 0, &link) == EBPF_SUCCESS);
     REQUIRE(link != nullptr);
 
@@ -2552,8 +2553,7 @@ _link_set_legacy_mode_idempotent(ebpf_execution_type_t execution_type)
 
     // Detach and destroy the link. If the second call leaked a reference, this would leave a
     // dangling kernel object whose refcount never reaches zero.
-    hook.detach_link(link);
-    hook.close_link(link);
+    hook.detach_and_close_link(&link);
 }
 
 DECLARE_ALL_TEST_CASES("link_set_legacy_mode_idempotent", "[end_to_end]", _link_set_legacy_mode_idempotent);
