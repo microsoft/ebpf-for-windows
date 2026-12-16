@@ -179,7 +179,9 @@ TEST_CASE("thread namespace selection and argument contracts", "[namespace][thre
 {
     namespace_fixture fixture;
     REQUIRE(selected_namespace() == default_namespace);
+#pragma warning(suppress : 6387) // Intentional null-argument validation.
     REQUIRE(ebpf_set_thread_namespace(nullptr) == EBPF_INVALID_ARGUMENT);
+#pragma warning(suppress : 6387) // Intentional null-argument validation.
     REQUIRE(ebpf_get_thread_namespace(nullptr) == EBPF_INVALID_ARGUMENT);
     for (const GUID& value : {namespace_a, namespace_a, namespace_b, default_namespace}) {
         REQUIRE(ebpf_set_thread_namespace(&value) == EBPF_SUCCESS);
@@ -293,7 +295,9 @@ TEST_CASE("thread namespace concurrent selection and ID isolation", "[namespace]
         }
         ready.arrive_and_wait();
         if (result.status == EBPF_SUCCESS) {
-            result.status = ebpf_get_thread_namespace(&result.selected);
+            if (auto status = ebpf_get_thread_namespace(&result.selected); status != EBPF_SUCCESS) {
+                result.status = status;
+            }
         }
     };
     std::jthread first(work, 0, std::cref(namespace_a));
@@ -1232,7 +1236,7 @@ TEST_CASE(
     REQUIRE(ebpf_set_thread_namespace(&namespace_a) == EBPF_SUCCESS);
     namespace_fd map(create_map());
     REQUIRE(bpf_obj_pin(map.value, pin_path) == 0);
-    std::array<wchar_t, 32768> module_path{};
+    std::vector<wchar_t> module_path(32768);
     DWORD length = GetModuleFileNameW(nullptr, module_path.data(), static_cast<DWORD>(module_path.size()));
     REQUIRE(length > 0);
     REQUIRE(length < module_path.size());

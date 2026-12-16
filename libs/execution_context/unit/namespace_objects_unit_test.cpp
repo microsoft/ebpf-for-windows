@@ -879,11 +879,11 @@ TEST_CASE("namespace pin concurrent insert and snapshot lifetime", "[namespace][
                     ebpf_pinning_entry_t* entries = nullptr;
                     result = ebpf_pinning_table_enumerate_entries(
                         table.get(), namespace_id, EBPF_OBJECT_MAP, &count, &entries);
-                    if (result != EBPF_SUCCESS || count > 1) {
+                    if (result != EBPF_SUCCESS || count > 1 || (count != 0 && entries == nullptr)) {
                         valid.store(false);
                     }
                     std::this_thread::yield();
-                    for (uint16_t index = 0; index < count; index++) {
+                    for (uint16_t index = 0; entries != nullptr && index < count; index++) {
                         if (memcmp(&entries[index].object->namespace_id, namespace_id, sizeof(GUID)) != 0) {
                             valid.store(false);
                         }
@@ -998,11 +998,16 @@ TEST_CASE("namespace ID publication and removal race", "[namespace][namespace_ob
         std::atomic<bool> done = false;
         std::atomic<bool> valid = true;
         std::atomic<ebpf_id_t> latest = 0;
+        ebpf_result_t producer_result = EBPF_SUCCESS;
         std::thread producer([&]() {
             start.arrive_and_wait();
             for (size_t i = 0; i < 256; i++) {
                 namespace_epoch epoch;
-                auto object = make_object(namespace_a, EBPF_OBJECT_MAP, freed);
+                object_ptr object;
+                producer_result = try_make_object(namespace_a, EBPF_OBJECT_MAP, freed, object);
+                if (producer_result != EBPF_SUCCESS) {
+                    break;
+                }
                 latest.store(object->id);
                 std::this_thread::yield();
             }
@@ -1037,6 +1042,7 @@ TEST_CASE("namespace ID publication and removal race", "[namespace][namespace_ob
         });
         producer.join();
         observer.join();
+        REQUIRE(producer_result == EBPF_SUCCESS);
         REQUIRE(valid.load());
     }
     REQUIRE(freed == 256);
@@ -1388,7 +1394,7 @@ TEST_CASE("namespace_NU36_snapshot_delete_epoch_schedule", "[namespace][namespac
                 snapshot =
                     ebpf_pinning_table_enumerate_entries(table.get(), &namespace_a, EBPF_OBJECT_MAP, &count, &entries);
             }
-            if (snapshot == EBPF_SUCCESS && count == 1) {
+            if (snapshot == EBPF_SUCCESS && count == 1 && entries != nullptr) {
                 (void)namespace_operation_gate::callback(
                     EBPF_OBJECT_TEST_BEFORE_TRY_REFERENCE, entries[0].object, &gate);
                 valid.store(

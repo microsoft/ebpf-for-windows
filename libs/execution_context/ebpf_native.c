@@ -2532,7 +2532,7 @@ Done:
 
 _Must_inspect_result_ ebpf_result_t
 ebpf_native_load(
-    _In_reads_(service_name_length) const wchar_t* service_name,
+    _In_reads_bytes_(service_name_length) const wchar_t* service_name,
     uint16_t service_name_length,
     _In_ const GUID* module_id,
     _Out_ ebpf_handle_t* module_handle,
