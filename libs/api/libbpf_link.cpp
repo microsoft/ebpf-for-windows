@@ -37,12 +37,6 @@ bpf_link__open(const char* path)
         return nullptr;
     }
     link->disconnected = false;
-    result = ebpf_get_namespace_for_pin(&link->pinned_namespace);
-    if (result != EBPF_SUCCESS) {
-        ebpf_link_close(link);
-        libbpf_result_err(result);
-        return nullptr;
-    }
 
     return link;
 }
@@ -52,13 +46,7 @@ bpf_link__pin(struct bpf_link* link, const char* path)
 {
     ebpf_api_namespace_guard namespace_guard;
     ebpf_result_t result;
-    GUID namespace_id;
-    result = ebpf_get_namespace_for_pin(&namespace_id);
-    if (result != EBPF_SUCCESS) {
-        return libbpf_result_err(result);
-    }
-
-    if (link->pin_path && IsEqualGUID(link->pinned_namespace, namespace_id)) {
+    if (link->pin_path) {
         return libbpf_err(-EBUSY);
     }
 
@@ -73,7 +61,6 @@ bpf_link__pin(struct bpf_link* link, const char* path)
     } else {
         ebpf_free(link->pin_path);
         link->pin_path = pin_path;
-        link->pinned_namespace = namespace_id;
     }
 
     return libbpf_result_err(result);
@@ -84,25 +71,17 @@ bpf_link__unpin(struct bpf_link* link)
 {
     ebpf_api_namespace_guard namespace_guard;
     ebpf_result_t result;
-    GUID namespace_id;
-    result = ebpf_get_namespace_for_pin(&namespace_id);
-    if (result != EBPF_SUCCESS) {
-        return libbpf_result_err(result);
-    }
-
     if (!link->pin_path) {
         return libbpf_err(-ENOENT);
     }
 
-    result = ebpf_object_unpin(link->pin_path);
+    result = ebpf_object_unpin_by_fd(link->fd, link->pin_path);
     if (result != EBPF_SUCCESS) {
         return libbpf_result_err(result);
     }
 
-    if (IsEqualGUID(link->pinned_namespace, namespace_id)) {
-        ebpf_free(link->pin_path);
-        link->pin_path = nullptr;
-    }
+    ebpf_free(link->pin_path);
+    link->pin_path = nullptr;
     return 0;
 }
 

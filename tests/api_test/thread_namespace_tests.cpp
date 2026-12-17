@@ -27,6 +27,7 @@
 #include <array>
 #include <atomic>
 #include <barrier>
+#include <cerrno>
 #include <filesystem>
 #include <io.h>
 #include <memory>
@@ -427,14 +428,110 @@ TEST_CASE("thread namespace wrapper pin status is selection neutral", "[namespac
         REQUIRE(bpf_map__is_pinned(map));
         if (value != namespace_a) {
             REQUIRE(bpf_map__pin(map, pin_path) < 0);
-            REQUIRE(bpf_map__unpin(map, pin_path) < 0);
+            REQUIRE(bpf_map__unpin(map, nullptr) == -EINVAL);
+            namespace_fd foreign(create_map());
+            REQUIRE(bpf_obj_pin(foreign.value, pin_path) == 0);
+            REQUIRE(bpf_map__unpin(map, nullptr) == -EINVAL);
+            REQUIRE(bpf_map__unpin(map, pin_path) == -EINVAL);
+#if defined(EBPF_NAMESPACE_UNIT_TEST)
+            REQUIRE(ebpf_object_unpin_by_fd(ebpf_fd_invalid, pin_path) == EBPF_INVALID_FD);
+            namespace_fd closed(create_map());
+            int closed_fd = closed.value;
+            REQUIRE(ebpf_close_fd(closed_fd) == EBPF_SUCCESS);
+            closed.value = ebpf_fd_invalid;
+            REQUIRE(ebpf_object_unpin_by_fd(closed_fd, pin_path) == EBPF_INVALID_FD);
+#endif
+            namespace_fd retained(bpf_obj_get(pin_path));
+            REQUIRE(retained.value > 0);
+            REQUIRE(map_id(retained.value) == map_id(foreign.value));
+            REQUIRE(ebpf_object_unpin(pin_path) == EBPF_SUCCESS);
             REQUIRE(bpf_map__is_pinned(map));
         }
     }
-    REQUIRE(bpf_map__unpin(map, pin_path) == 0);
+    namespace_fd retained(bpf_obj_get(pin_path));
+    REQUIRE(retained.value > 0);
+    REQUIRE(map_id(retained.value) == map_id(bpf_map__fd(map)));
+    REQUIRE(bpf_map__unpin(map, nullptr) == 0);
     REQUIRE_FALSE(bpf_map__is_pinned(map));
     REQUIRE(ebpf_set_thread_namespace(&namespace_b) == EBPF_SUCCESS);
     REQUIRE_FALSE(bpf_map__is_pinned(map));
+}
+
+TEST_CASE(
+    "thread namespace wrapper unpin rejects a different object at the same path",
+    "[namespace][thread_namespace][native]")
+{
+    namespace_fixture fixture;
+    REQUIRE(ebpf_set_thread_namespace(&namespace_a) == EBPF_SUCCESS);
+#if defined(EBPF_NAMESPACE_UNIT_TEST)
+    auto object = load_native_object("test_sample_ebpf_um.dll");
+#else
+    native_module_helper_t native_helper;
+    native_helper.initialize("test_sample_ebpf", EBPF_EXECUTION_NATIVE);
+    auto object = load_native_object(native_helper.get_file_name().c_str());
+#endif
+    bpf_map* map = bpf_object__next_map(object.get(), nullptr);
+    REQUIRE(map != nullptr);
+    REQUIRE(bpf_map__pin(map, pin_path) == 0);
+    REQUIRE(ebpf_object_unpin(pin_path) == EBPF_SUCCESS);
+    namespace_fd other(create_map());
+    REQUIRE(bpf_obj_pin(other.value, pin_path) == 0);
+    REQUIRE(bpf_map__unpin(map, nullptr) == -ENOENT);
+    REQUIRE(bpf_map__is_pinned(map));
+    namespace_fd retained(bpf_obj_get(pin_path));
+    REQUIRE(retained.value > 0);
+    REQUIRE(map_id(retained.value) == map_id(other.value));
+    REQUIRE(ebpf_object_unpin(pin_path) == EBPF_SUCCESS);
+}
+
+TEST_CASE("thread namespace link and program unpin validate object owners", "[namespace][thread_namespace][native]")
+{
+    namespace_fixture fixture;
+    REQUIRE(ebpf_set_thread_namespace(&namespace_a) == EBPF_SUCCESS);
+#if defined(EBPF_NAMESPACE_UNIT_TEST)
+    auto object = load_native_object("test_sample_ebpf_um.dll");
+#else
+    native_module_helper_t native_helper;
+    native_helper.initialize("test_sample_ebpf", EBPF_EXECUTION_NATIVE);
+    auto object = load_native_object(native_helper.get_file_name().c_str());
+#endif
+    const char program_path[] = "BPF:\\thread_namespace_program_unpin";
+    const char link_path[] = "BPF:\\thread_namespace_link_unpin";
+    bpf_program* program = bpf_object__next_program(object.get(), nullptr);
+    REQUIRE(program != nullptr);
+    REQUIRE(bpf_program__pin(program, program_path) == 0);
+    std::unique_ptr<bpf_link, decltype(&bpf_link__destroy)> link(bpf_program__attach(program), bpf_link__destroy);
+    REQUIRE(link != nullptr);
+    REQUIRE(bpf_link__pin(link.get(), link_path) == 0);
+    std::unique_ptr<bpf_link, decltype(&bpf_link__destroy)> opened(bpf_link__open(link_path), bpf_link__destroy);
+    REQUIRE(opened != nullptr);
+    bpf_link__disconnect(opened.get());
+
+    REQUIRE(ebpf_set_thread_namespace(&namespace_b) == EBPF_SUCCESS);
+    REQUIRE(bpf_program__unpin(program, program_path) == -EINVAL);
+    REQUIRE(bpf_link__unpin(opened.get()) == -EINVAL);
+    namespace_fd foreign(create_map());
+    for (const char* path : {program_path, link_path}) {
+        REQUIRE(bpf_obj_pin(foreign.value, path) == 0);
+    }
+    REQUIRE(bpf_program__unpin(program, program_path) == -EINVAL);
+    REQUIRE(bpf_link__unpin(opened.get()) == -EINVAL);
+    for (const char* path : {program_path, link_path}) {
+        namespace_fd retained(bpf_obj_get(path));
+        REQUIRE(retained.value > 0);
+        REQUIRE(map_id(retained.value) == map_id(foreign.value));
+    }
+
+    REQUIRE(ebpf_set_thread_namespace(&namespace_a) == EBPF_SUCCESS);
+    REQUIRE(bpf_program__unpin(program, program_path) == 0);
+    REQUIRE(bpf_link__unpin(opened.get()) == 0);
+    REQUIRE(ebpf_set_thread_namespace(&namespace_b) == EBPF_SUCCESS);
+    for (const char* path : {program_path, link_path}) {
+        namespace_fd retained(bpf_obj_get(path));
+        REQUIRE(retained.value > 0);
+        REQUIRE(map_id(retained.value) == map_id(foreign.value));
+        REQUIRE(ebpf_object_unpin(path) == EBPF_SUCCESS);
+    }
 }
 
 TEST_CASE("thread namespace retained graph handles compare owners not selection", "[namespace][thread_namespace]")

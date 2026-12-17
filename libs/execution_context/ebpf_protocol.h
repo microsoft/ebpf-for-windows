@@ -285,10 +285,17 @@ typedef struct _ebpf_operation_map_get_next_key_reply
     uint8_t next_key[1];
 } ebpf_operation_map_get_next_key_reply_t;
 
+typedef enum _ebpf_pinning_action
+{
+    EBPF_PINNING_ACTION_PIN,
+    EBPF_PINNING_ACTION_UNPIN,
+} ebpf_pinning_action_t;
+
 typedef struct _ebpf_operation_update_map_pinning_request
 {
     struct _ebpf_operation_header header;
     ebpf_handle_t handle;
+    ebpf_pinning_action_t action;
     uint8_t path[1];
 } ebpf_operation_update_pinning_request_t;
 
@@ -526,7 +533,7 @@ typedef struct _ebpf_operation_load_native_programs_reply
     struct _ebpf_operation_header header;
     size_t program_handle_count;
     size_t map_handle_count;
-    // Map handles, program handles, per-map pin ownership bytes, then the creation namespace GUID.
+    // Map handles, program handles, then per-map pin ownership bytes.
     // The entire reply is required before loading starts.
     uint8_t data[1];
 } ebpf_operation_load_native_programs_reply_t;

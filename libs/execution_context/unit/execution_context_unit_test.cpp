@@ -2722,6 +2722,24 @@ TEST_CASE("EBPF_OPERATION_UPDATE_PINNING", "[execution_context][negative]")
     update_pinning_request = reinterpret_cast<ebpf_operation_update_pinning_request_t*>(request.data());
     update_pinning_request->handle = ebpf_handle_invalid - 1;
     REQUIRE(invoke_protocol(EBPF_OPERATION_UPDATE_PINNING, request) == EBPF_INVALID_OBJECT);
+
+    update_pinning_request->action = EBPF_PINNING_ACTION_UNPIN;
+    REQUIRE(invoke_protocol(EBPF_OPERATION_UPDATE_PINNING, request) == EBPF_INVALID_OBJECT);
+    update_pinning_request->action = static_cast<ebpf_pinning_action_t>(2);
+    REQUIRE(invoke_protocol(EBPF_OPERATION_UPDATE_PINNING, request) == EBPF_INVALID_ARGUMENT);
+
+    const char path[] = "object_unpin";
+    request.resize(offsetof(ebpf_operation_update_pinning_request_t, path) + sizeof(path) - 1);
+    update_pinning_request = reinterpret_cast<ebpf_operation_update_pinning_request_t*>(request.data());
+    update_pinning_request->handle = map_handles["BPF_MAP_TYPE_HASH"];
+    update_pinning_request->action = EBPF_PINNING_ACTION_PIN;
+    memcpy(update_pinning_request->path, path, sizeof(path) - 1);
+    REQUIRE(invoke_protocol(EBPF_OPERATION_UPDATE_PINNING, request) == EBPF_SUCCESS);
+    update_pinning_request->handle = ebpf_handle_invalid;
+    REQUIRE(invoke_protocol(EBPF_OPERATION_UPDATE_PINNING, request) == EBPF_INVALID_FD);
+    update_pinning_request->handle = map_handles["BPF_MAP_TYPE_HASH"];
+    update_pinning_request->action = EBPF_PINNING_ACTION_UNPIN;
+    REQUIRE(invoke_protocol(EBPF_OPERATION_UPDATE_PINNING, request) == EBPF_SUCCESS);
 }
 
 TEST_CASE("EBPF_OPERATION_GET_PINNED_OBJECT", "[execution_context][negative]")

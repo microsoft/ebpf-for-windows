@@ -729,9 +729,6 @@ _ebpf_core_protocol_load_native_programs(
         if (result == EBPF_SUCCESS) {
             result = ebpf_safe_size_t_add(required_reply_length, receipt_bytes, &required_reply_length);
         }
-        if (result == EBPF_SUCCESS) {
-            result = ebpf_safe_size_t_add(required_reply_length, sizeof(GUID), &required_reply_length);
-        }
         if (result != EBPF_SUCCESS) {
             goto Done;
         }
@@ -797,10 +794,6 @@ _ebpf_core_protocol_load_native_programs(
     if (map_pin_ownership != NULL) {
         memcpy(reply->data + map_handles_size + program_handles_size, map_pin_ownership, count_of_map_handles);
     }
-    memcpy(
-        reply->data + map_handles_size + program_handles_size + count_of_map_handles,
-        &context->namespace_id,
-        sizeof(GUID));
     reply->header.length = (uint16_t)required_reply_length;
 
 Done:
@@ -1436,6 +1429,7 @@ _ebpf_core_protocol_update_pinning(
     _In_ const ebpf_request_context_t* context, _In_ const ebpf_operation_update_pinning_request_t* request)
 {
     EBPF_LOG_ENTRY();
+    ebpf_core_object_t* object = NULL;
     size_t path_length;
     ebpf_result_t retval = ebpf_safe_size_t_subtract(
         request->header.length, EBPF_OFFSET_OF(ebpf_operation_update_pinning_request_t, path), &path_length);
@@ -1450,9 +1444,37 @@ _ebpf_core_protocol_update_pinning(
         goto Done;
     }
 
-    retval = ebpf_core_update_pinning(&context->namespace_id, request->handle, &path);
+    switch (request->action) {
+    case EBPF_PINNING_ACTION_PIN:
+        if (request->handle == ebpf_handle_invalid) {
+            retval = EBPF_INVALID_FD;
+            goto Done;
+        }
+        retval = ebpf_core_update_pinning(&context->namespace_id, request->handle, &path);
+        break;
+    case EBPF_PINNING_ACTION_UNPIN:
+        if (request->handle == ebpf_handle_invalid) {
+            retval = ebpf_core_update_pinning(&context->namespace_id, request->handle, &path);
+            break;
+        }
+        retval = EBPF_OBJECT_REFERENCE_BY_HANDLE(request->handle, EBPF_OBJECT_UNKNOWN, &object);
+        if (retval != EBPF_SUCCESS) {
+            goto Done;
+        }
+        if (memcmp(&object->namespace_id, &context->namespace_id, sizeof(GUID)) != 0) {
+            retval = EBPF_INVALID_ARGUMENT;
+            goto Done;
+        }
+        retval =
+            ebpf_pinning_table_delete_if_matches(_ebpf_core_map_pinning_table, &context->namespace_id, &path, object);
+        break;
+    default:
+        retval = EBPF_INVALID_ARGUMENT;
+        break;
+    }
 
 Done:
+    EBPF_OBJECT_RELEASE_REFERENCE(object);
     EBPF_RETURN_RESULT(retval);
 }
 

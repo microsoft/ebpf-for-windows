@@ -3372,7 +3372,7 @@ TEST_CASE("load_native_program_negative3", "[end-to-end]")
             &provider_module_id, nullptr, MAP_COUNT, map_handles, PROGRAM_COUNT, program_handles) != ERROR_SUCCESS);
 }
 
-TEST_CASE("load_native_program_reply_namespace_and_pin_status", "[end_to_end][native]")
+TEST_CASE("load_native_program_reply_pin_status", "[end_to_end][native]")
 {
     _test_helper_end_to_end test_helper;
     test_helper.initialize();
@@ -3408,7 +3408,7 @@ TEST_CASE("load_native_program_reply_namespace_and_pin_status", "[end_to_end][na
     const size_t handles_size = (count_of_maps + count_of_programs) * sizeof(ebpf_handle_t);
     const size_t handles_reply_size = offsetof(ebpf_operation_load_native_programs_reply_t, data) + handles_size;
     const size_t receipt_bytes = count_of_maps;
-    const size_t required_reply_size = handles_reply_size + receipt_bytes + sizeof(GUID);
+    const size_t required_reply_size = handles_reply_size + receipt_bytes;
     const bool direct_dispatch = GENERATE(false, true);
     for (size_t short_length : {handles_reply_size, required_reply_size - 1}) {
         ebpf_protocol_buffer_t short_reply(short_length);
@@ -3472,9 +3472,6 @@ TEST_CASE("load_native_program_reply_namespace_and_pin_status", "[end_to_end][na
     for (size_t i = 0; i < count_of_maps; i++) {
         REQUIRE(reply->data[handles_size + i] == EBPF_NATIVE_MAP_PIN_NONE);
     }
-    GUID creation_namespace;
-    memcpy(&creation_namespace, reply->data + handles_size + receipt_bytes, sizeof(creation_namespace));
-    REQUIRE(IsEqualGUID(creation_namespace, GUID_NULL));
     Platform::_delete_service(service_handle);
 }
 

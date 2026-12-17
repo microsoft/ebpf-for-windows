@@ -908,8 +908,17 @@ _ebpf_driver_io_device_control(
 
     switch (io_control_code) {
     case IOCTL_EBPF_CTL_METHOD_BUFFERED:
+        // Verify that length of the input buffer supplied to the request object
+        // is not zero
         if (input_buffer_length != 0) {
-            status = WdfRequestRetrieveInputBuffer(request, input_buffer_length, &input_buffer, &actual_input_length);
+            // Retrieve the input buffer associated with the request object
+            status = WdfRequestRetrieveInputBuffer(
+                request,             // Request object
+                input_buffer_length, // Length of input buffer
+                &input_buffer,       // Pointer to buffer
+                &actual_input_length // Length of buffer
+            );
+
             if (!NT_SUCCESS(status)) {
                 EBPF_LOG_NTSTATUS_API_FAILURE(EBPF_TRACELOG_KEYWORD_ERROR, WdfRequestRetrieveInputBuffer, status);
                 goto Done;
@@ -976,6 +985,7 @@ _ebpf_driver_io_device_control(
 
                 // Be aware: Input and output buffer point to the same memory.
                 if (minimum_reply_size > 0) {
+                    // Retrieve output buffer associated with the request object
                     status = WdfRequestRetrieveOutputBuffer(
                         request, output_buffer_length, &output_buffer, &actual_output_length);
                     if (!NT_SUCCESS(status)) {

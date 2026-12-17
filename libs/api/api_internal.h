@@ -24,7 +24,7 @@ class ebpf_api_namespace_guard
 };
 
 ebpf_result_t
-ebpf_get_namespace_for_pin(_Out_ GUID* namespace_id) noexcept;
+ebpf_object_unpin_by_fd(fd_t fd, _In_z_ const char* path) noexcept;
 
 void
 ebpf_object_unpin_cleanup(_In_z_ const char* path) noexcept;
@@ -78,7 +78,6 @@ typedef struct bpf_map
     ebpf_map_definition_in_memory_t map_definition;
     char* pin_path;
     bool pinned;
-    GUID pinned_namespace;
     // Whether this map is newly created or reused
     // from an existing map.
     bool reused;
@@ -87,7 +86,6 @@ typedef struct bpf_map
 typedef struct bpf_link
 {
     char* pin_path;
-    GUID pinned_namespace;
     ebpf_handle_t handle;
     fd_t fd;
     bool disconnected;
