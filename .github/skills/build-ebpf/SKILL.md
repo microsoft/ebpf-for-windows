@@ -22,7 +22,7 @@ Build the eBPF for Windows solution or individual components using MSBuild.
 
 - **Visual Studio Developer PowerShell** (required — regular PowerShell lacks build environment variables)
 - MSBuild from VS Build Tools
-- Must run from the **solution root directory** (`ebpf-for-windows.sln` location)
+- Must run from the **solution root directory** (`ebpf-for-windows.slnx` location)
 
 ## Build Instructions
 
@@ -46,7 +46,7 @@ If the user doesn't specify, use `Debug` and `x64`.
 ### Step 3: Construct and Run the MSBuild Command
 
 **CRITICAL RULES:**
-- Always use the **solution file**: `msbuild ebpf-for-windows.sln` — never build `.vcxproj` files directly
+- Always use the **solution file**: `msbuild ebpf-for-windows.slnx` — never build `.vcxproj` files directly
 - Always run from the **solution root directory**
 - Use `/m` for parallel builds
 - For first-time or fresh builds, add `-Restore` to restore NuGet packages
@@ -56,29 +56,29 @@ If the user doesn't specify, use `Debug` and `x64`.
 
 ```powershell
 # Standard build
-msbuild ebpf-for-windows.sln /m /p:Configuration=Debug /p:Platform=x64
+msbuild ebpf-for-windows.slnx /m /p:Configuration=Debug /p:Platform=x64
 
 # With NuGet restore (first-time or after package changes)
-msbuild ebpf-for-windows.sln /m /p:Configuration=Debug /p:Platform=x64 -Restore
+msbuild ebpf-for-windows.slnx /m /p:Configuration=Debug /p:Platform=x64 -Restore
 
 # Clean the solution
-msbuild ebpf-for-windows.sln /m /p:Configuration=Debug /p:Platform=x64 /t:clean
+msbuild ebpf-for-windows.slnx /m /p:Configuration=Debug /p:Platform=x64 /t:clean
 
 # With static analysis
-msbuild ebpf-for-windows.sln /m /p:Configuration=Release /p:Platform=x64 /p:Analysis=True
+msbuild ebpf-for-windows.slnx /m /p:Configuration=Release /p:Platform=x64 /p:Analysis=True
 ```
 
 #### Targeted Component Build
 
 ```powershell
 # Single target
-msbuild ebpf-for-windows.sln /m /p:Configuration=Debug /p:Platform=x64 /t:drivers\EbpfCore
+msbuild ebpf-for-windows.slnx /m /p:Configuration=Debug /p:Platform=x64 /t:drivers\EbpfCore
 
 # Multiple targets
-msbuild ebpf-for-windows.sln /m /p:Configuration=Debug /p:Platform=x64 /t:"drivers\EbpfCore,drivers\netebpfext,tests\unit_tests"
+msbuild ebpf-for-windows.slnx /m /p:Configuration=Debug /p:Platform=x64 /t:"drivers\EbpfCore,drivers\netebpfext,tests\unit_tests"
 
 # Clean + rebuild a target (use semicolon or comma separator)
-msbuild ebpf-for-windows.sln /m /p:Configuration=Debug /p:Platform=x64 /t:"tools\bpf2c:Clean;tools\bpf2c"
+msbuild ebpf-for-windows.slnx /m /p:Configuration=Debug /p:Platform=x64 /t:"tools\bpf2c:Clean;tools\bpf2c"
 ```
 
 ### Step 4: Analyze Results
@@ -277,7 +277,7 @@ Build artifacts are placed under:
 For targeted builds where you only need to see errors, use `/v:q /nologo`:
 
 ```powershell
-msbuild ebpf-for-windows.sln /m /p:Configuration=Debug /p:Platform=x64 /t:"tools\bpf2c" /v:q /nologo
+msbuild ebpf-for-windows.slnx /m /p:Configuration=Debug /p:Platform=x64 /t:"tools\bpf2c" /v:q /nologo
 ```
 
 Pipe through `| Select-Object -Last N` to see just the tail when checking for success/failure.
