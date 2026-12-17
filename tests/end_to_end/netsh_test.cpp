@@ -841,6 +841,22 @@ _test_show_maps(ebpf_execution_type_t execution_type)
 DECLARE_JIT_TEST_CASES("show maps", "[netsh][maps]", _test_show_maps);
 
 static void
+_test_add_program_no_programs(ebpf_execution_type_t execution_type)
+{
+    _test_helper_netsh test_helper;
+    test_helper.initialize();
+    const wchar_t* file_name = execution_type == EBPF_EXECUTION_NATIVE ? L"empty_um.dll" : L"empty.o";
+
+    int result;
+    std::string output = _run_netsh_command(handle_ebpf_add_program, file_name, nullptr, nullptr, &result);
+    REQUIRE(result == ERROR_SUPPRESS_OUTPUT);
+    REQUIRE(output == "error: file does not contain any programs\n");
+    verify_no_programs_exist();
+}
+
+DECLARE_ALL_TEST_CASES("add program with no programs", "[netsh][programs]", _test_add_program_no_programs);
+
+static void
 _test_show_links(ebpf_execution_type_t execution_type)
 {
     _test_helper_netsh test_helper;
