@@ -21,6 +21,14 @@ typedef _Return_type_success_(return >= 0) LONG NTSTATUS;
 // (and also show the Win32 error code that the NTSTATUS maps to).
 // This should be consistent with win32_error_code_to_ebpf_result()
 // in include\ebpf_utilities.h.
+//
+// The table below backs both directions of the conversion. The reverse mapping
+// (_ntstatus_to_ebpf_result) is header-only. The forward mapping (ebpf_result_to_ntstatus) is
+// header-only by default (so SDK/NuGet consumers that ship only this header plus ebpfapi.lib
+// inherit no extra link dependency) and becomes an exported symbol from libs\runtime\ebpf_error.c
+// when EBPF_RESULT_TO_NTSTATUS_NO_INLINE is defined before including this header, letting
+// in-tree consumers such as extension drivers consume it from ebpfcore.sys instead of
+// duplicating the mapping table.
 static const NTSTATUS _ebpf_result_mapping[] = {
     /* EBPF_SUCCESS */ (NTSTATUS)STATUS_SUCCESS /* ERROR_SUCCESS */,
     /* EBPF_VERIFICATION_FAILED */ (NTSTATUS)STATUS_VERIFIER_STOP /* ERROR_VERIFIER_STOP */,
@@ -69,6 +77,10 @@ static_assert(
  * @param[in] result ebpf_result_t to map.
  * @return The generic NTSTATUS code.
  */
+#ifndef EBPF_RESULT_TO_NTSTATUS_NO_INLINE
+// Header-only fallback (default): source-compatible and link-free for SDK/NuGet consumers,
+// which receive this header and ebpfapi.lib from the package but cannot link the platform
+// static libraries.
 static inline NTSTATUS
 ebpf_result_to_ntstatus(ebpf_result_t result)
 {
@@ -81,6 +93,21 @@ ebpf_result_to_ntstatus(ebpf_result_t result)
     }
     return _ebpf_result_mapping[result];
 }
+#else
+// Opt-in declaration of the exported copy: define EBPF_RESULT_TO_NTSTATUS_NO_INLINE before
+// including this header to consume the ebpf_result_to_ntstatus() symbol exported by the
+// runtime (libs\runtime\ebpf_error.c, linked into ebpfcore.sys and the platform libraries)
+// instead of compiling the inline copy above. Used by libs\runtime\ebpf_error.c itself.
+#ifdef __cplusplus
+extern "C"
+{
+#endif
+    NTSTATUS
+    ebpf_result_to_ntstatus(ebpf_result_t result);
+#ifdef __cplusplus
+}
+#endif
+#endif /* EBPF_RESULT_TO_NTSTATUS_NO_INLINE */
 
 /**
  * @brief Map an NTSTATUS code to an ebpf_result_t.
