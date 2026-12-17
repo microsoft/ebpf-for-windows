@@ -55,9 +55,9 @@ template <typename T> class _performance_measure
         for (uint32_t i = 0; i < cpu_count; i++) {
             threads.emplace_back(std::thread([i, this, &ready_count] {
                 uint32_t local_cpu_id = i;
-                uintptr_t thread_mask = local_cpu_id;
-                thread_mask = static_cast<uintptr_t>(1) << thread_mask;
-                SetThreadAffinityMask(GetCurrentThread(), thread_mask);
+                GROUP_AFFINITY old_cpu_affinity{};
+                // Keep usersim's cached affinity in sync across simulated IRQL transitions.
+                ebpf_assert_success(ebpf_set_current_thread_cpu_affinity(local_cpu_id, &old_cpu_affinity));
                 ebpf_interlocked_increment_int32(&ready_count);
                 WaitForSingleObject(start_event, INFINITE);
                 KIRQL old_irql = PASSIVE_LEVEL;
@@ -74,6 +74,10 @@ template <typename T> class _performance_measure
                         counters[local_cpu_id].QuadPart += end_time.QuadPart - start_time.QuadPart;
                         if (!preemptible) {
                             KeLowerIrql(old_irql);
+                        }
+                        if (local_cpu_id == 0 && k != 0) {
+                            // Leave scheduling headroom without including the sleep in the measured interval.
+                            Sleep(1);
                         }
                         if (!preemptible) {
                             old_irql = KeRaiseIrqlToDpcLevel();
