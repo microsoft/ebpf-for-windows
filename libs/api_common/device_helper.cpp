@@ -28,7 +28,6 @@ typedef struct _async_ioctl_completion_context
 
 // Handle used for synchronous calls to the driver.
 static thread_local ebpf_handle_t _sync_device_handle = ebpf_handle_invalid;
-static thread_local size_t _namespace_operation_depth;
 static thread_local bool _namespace_transition;
 // Handle used for asynchronous calls to the driver.
 static ebpf_handle_t _async_device_handle = ebpf_handle_invalid;
@@ -89,8 +88,8 @@ clean_up_async_device_handle()
 void
 clean_up_sync_device_handle()
 {
-    // The control file is the only selection authority; active operations must retain it.
-    if (_namespace_operation_depth != 0 || _namespace_transition) {
+    // The control file is the only selection authority; close it only for terminal cleanup.
+    if (_namespace_transition) {
         return;
     }
     if (_sync_device_handle != ebpf_handle_invalid) {
@@ -127,26 +126,13 @@ _set_file_namespace(ebpf_handle_t handle, const GUID& namespace_id) noexcept
     return returned == 0 ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
 }
 
-void
-begin_thread_namespace_operation() noexcept
-{
-    ++_namespace_operation_depth;
-}
-
-void
-end_thread_namespace_operation() noexcept
-{
-    ebpf_assert(_namespace_operation_depth != 0);
-    --_namespace_operation_depth;
-}
-
 ebpf_result_t
 set_thread_namespace(_In_ const GUID* namespace_id) noexcept
 {
     if (namespace_id == nullptr) {
         return EBPF_INVALID_ARGUMENT;
     }
-    if (_namespace_operation_depth != 0 || _namespace_transition) {
+    if (_namespace_transition) {
         return EBPF_INVALID_STATE;
     }
     const GUID requested_namespace = *namespace_id;

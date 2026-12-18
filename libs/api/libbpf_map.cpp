@@ -114,7 +114,6 @@ bpf_map__pin(struct bpf_map* map, const char* path)
 int
 bpf_object__pin_maps(struct bpf_object* obj, const char* path)
 {
-    ebpf_api_namespace_guard namespace_guard;
     struct bpf_map* map;
     int err;
 
@@ -162,7 +161,6 @@ err_unpin_maps:
 int
 bpf_object__unpin_maps(struct bpf_object* obj, const char* path)
 {
-    ebpf_api_namespace_guard namespace_guard;
     struct bpf_map* map;
     int err;
 

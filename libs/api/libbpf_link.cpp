@@ -10,7 +10,6 @@
 struct bpf_link*
 bpf_link__open(const char* path)
 {
-    ebpf_api_namespace_guard namespace_guard;
     struct bpf_link* link = nullptr;
     fd_t link_fd;
     ebpf_result_t result;
@@ -44,7 +43,6 @@ bpf_link__open(const char* path)
 int
 bpf_link__pin(struct bpf_link* link, const char* path)
 {
-    ebpf_api_namespace_guard namespace_guard;
     ebpf_result_t result;
     if (link->pin_path) {
         return libbpf_err(-EBUSY);
@@ -69,7 +67,6 @@ bpf_link__pin(struct bpf_link* link, const char* path)
 int
 bpf_link__unpin(struct bpf_link* link)
 {
-    ebpf_api_namespace_guard namespace_guard;
     ebpf_result_t result;
     if (!link->pin_path) {
         return libbpf_err(-ENOENT);

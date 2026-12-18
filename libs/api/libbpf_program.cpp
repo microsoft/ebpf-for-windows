@@ -384,7 +384,6 @@ __bpf_program__pin_name(struct bpf_program* prog)
 int
 bpf_object__pin_programs(struct bpf_object* obj, const char* path)
 {
-    ebpf_api_namespace_guard namespace_guard;
     struct bpf_program* prog;
     int err;
 
@@ -445,7 +444,6 @@ err_unpin_programs:
 int
 bpf_object__unpin_programs(struct bpf_object* obj, const char* path)
 {
-    ebpf_api_namespace_guard namespace_guard;
     struct bpf_program* prog;
     int err;
 

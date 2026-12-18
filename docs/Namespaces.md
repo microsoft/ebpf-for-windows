@@ -122,6 +122,9 @@ on the operation, not just whether an API accepts an fd or object pointer.
 Call `ebpf_set_thread_namespace()` on the thread performing namespace-dependent
 work. Check the result; if selection fails, do not proceed with that work.
 
+Select or change the namespace between synchronous SDK calls. Reentrant
+namespace changes during an SDK operation are not supported.
+
 Namespace selection remains on a worker until explicitly changed. If subsequent
 work expects the default namespace, reset the worker to `GUID_NULL` before
 returning it to the pool, whether the current work succeeds or fails. Check the

@@ -74,10 +74,6 @@ _Guarded_by_(_ebpf_state_mutex) static std::map<ebpf_handle_t, ebpf_map_t*> _ebp
 _Guarded_by_(_ebpf_state_mutex) static std::vector<ebpf_object_t*> _ebpf_objects;
 static std::mutex _ebpf_ring_mapping_mutex;
 
-ebpf_api_namespace_guard::ebpf_api_namespace_guard() { begin_thread_namespace_operation(); }
-
-ebpf_api_namespace_guard::~ebpf_api_namespace_guard() noexcept { end_thread_namespace_operation(); }
-
 _Must_inspect_result_ ebpf_result_t
 ebpf_set_thread_namespace(_In_ const GUID* namespace_guid) noexcept
 {
@@ -1642,7 +1638,6 @@ ebpf_free_string(_In_opt_ _Post_invalid_ const char* error_message) noexcept
 _Must_inspect_result_ ebpf_result_t
 ebpf_object_pin(fd_t fd, _In_z_ const char* path) NO_EXCEPT_TRY
 {
-    ebpf_api_namespace_guard namespace_guard;
     EBPF_LOG_ENTRY();
     ebpf_result_t result = EBPF_SUCCESS;
     ebpf_handle_t handle;
@@ -1689,7 +1684,6 @@ CATCH_NO_MEMORY_EBPF_RESULT
 static ebpf_result_t
 _ebpf_object_unpin(ebpf_handle_t handle, _In_z_ const char* path) NO_EXCEPT_TRY
 {
-    ebpf_api_namespace_guard namespace_guard;
     EBPF_LOG_ENTRY();
     ebpf_assert(path);
     char canonical_path[MAX_PATH];
@@ -1753,7 +1747,6 @@ ebpf_object_unpin_cleanup(_In_z_ const char* path) noexcept
 _Must_inspect_result_ ebpf_result_t
 ebpf_map_pin(_In_ struct bpf_map* map, _In_opt_z_ const char* path) NO_EXCEPT_TRY
 {
-    ebpf_api_namespace_guard namespace_guard;
     EBPF_LOG_ENTRY();
     ebpf_assert(map);
     ebpf_result_t result;
@@ -1823,7 +1816,6 @@ CATCH_NO_MEMORY_EBPF_RESULT
 _Must_inspect_result_ ebpf_result_t
 ebpf_map_unpin(_In_ struct bpf_map* map, _In_opt_z_ const char* path) NO_EXCEPT_TRY
 {
-    ebpf_api_namespace_guard namespace_guard;
     EBPF_LOG_ENTRY();
     ebpf_assert(map);
     ebpf_result_t result;
@@ -1852,7 +1844,6 @@ CATCH_NO_MEMORY_EBPF_RESULT
 ebpf_result_t
 ebpf_object_get(_In_z_ const char* path, _Out_ fd_t* fd) NO_EXCEPT_TRY
 {
-    ebpf_api_namespace_guard namespace_guard;
     EBPF_LOG_ENTRY();
     ebpf_assert(fd);
     ebpf_assert(path);
@@ -2152,7 +2143,6 @@ ebpf_program_attach(
     size_t attach_params_size,
     _Outptr_opt_ struct bpf_link** link) NO_EXCEPT_TRY
 {
-    ebpf_api_namespace_guard namespace_guard;
     EBPF_LOG_ENTRY();
 
     ebpf_assert(program);
@@ -2196,7 +2186,6 @@ ebpf_program_attach_by_fds(
     size_t attach_parameters_size,
     _Out_opt_ fd_t* link) NO_EXCEPT_TRY
 {
-    ebpf_api_namespace_guard namespace_guard;
     EBPF_LOG_ENTRY();
 
     ebpf_handle_t program_handle = _get_handle_from_file_descriptor(program_fd);
@@ -2222,7 +2211,6 @@ ebpf_program_attach_by_fd(
     size_t attach_parameters_size,
     _Outptr_opt_ struct bpf_link** link) NO_EXCEPT_TRY
 {
-    ebpf_api_namespace_guard namespace_guard;
     EBPF_LOG_ENTRY();
 
     ebpf_link_t* new_link = nullptr;
@@ -2375,7 +2363,6 @@ _Must_inspect_result_ ebpf_result_t
 ebpf_api_get_pinned_map_info(
     _Out_ uint16_t* map_count, _Outptr_result_buffer_maybenull_(*map_count) ebpf_map_info_t** map_info) NO_EXCEPT_TRY
 {
-    ebpf_api_namespace_guard namespace_guard;
     EBPF_LOG_ENTRY();
     ebpf_result_t result = EBPF_SUCCESS;
     ebpf_operation_get_pinned_map_info_request_t request = {
@@ -3959,7 +3946,6 @@ ebpf_program_load_bytes(
     _Out_ fd_t* program_fd,
     _Out_opt_ uint32_t* log_buffer_true_size) NO_EXCEPT_TRY
 {
-    ebpf_api_namespace_guard namespace_guard;
     EBPF_LOG_ENTRY();
     ebpf_assert(program_type);
     ebpf_assert(instructions);
@@ -4183,7 +4169,6 @@ _Requires_lock_not_held_(_ebpf_state_mutex) static ebpf_result_t
 _Must_inspect_result_ ebpf_result_t
 ebpf_object_load(_Inout_ struct bpf_object* object) NO_EXCEPT_TRY
 {
-    ebpf_api_namespace_guard namespace_guard;
     ebpf_result_t result;
     EBPF_LOG_ENTRY();
     ebpf_assert(object);
@@ -4720,7 +4705,6 @@ ebpf_object_load_native_by_fds(
     _Inout_ size_t* count_of_programs,
     _Out_writes_opt_(*count_of_programs) fd_t* program_fds) NO_EXCEPT_TRY
 {
-    ebpf_api_namespace_guard namespace_guard;
     EBPF_LOG_ENTRY();
 
     ebpf_assert(count_of_maps);

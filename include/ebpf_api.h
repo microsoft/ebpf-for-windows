@@ -43,12 +43,12 @@ extern "C"
      *
      * GUID_NULL resets selection to the default namespace. Existing object handles
      * remain valid. Namespaces are logical partitions, not an authorization boundary.
-     * Requires administrative privileges. Selection is not inherited by new threads
-     * and survives synchronous device-handle recreation. Applications reset pooled workers
+     * Requires administrative privileges. Selection is not inherited by new threads.
+     * Selection persists across SDK calls. Applications reset pooled workers
      * when later work assumes the default namespace, or explicitly select each task's
      * intended namespace. A failed SET preserves the previous selection.
      * @retval EBPF_INVALID_ARGUMENT namespace_guid is NULL.
-     * @retval EBPF_INVALID_STATE SET reenters a namespace-dependent library operation.
+     * @retval EBPF_INVALID_STATE Namespace selection is already being updated.
      */
     _Must_inspect_result_ ebpf_result_t
     ebpf_set_thread_namespace(_In_ const GUID* namespace_guid) EBPF_NO_EXCEPT;

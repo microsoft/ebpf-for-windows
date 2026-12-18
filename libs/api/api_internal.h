@@ -12,17 +12,6 @@
 
 struct bpf_object;
 
-// Retain the selector and reject SET throughout nested library operations; request GUIDs are captured in the kernel.
-class ebpf_api_namespace_guard
-{
-  public:
-    ebpf_api_namespace_guard();
-    ~ebpf_api_namespace_guard() noexcept;
-    ebpf_api_namespace_guard(const ebpf_api_namespace_guard&) = delete;
-    ebpf_api_namespace_guard&
-    operator=(const ebpf_api_namespace_guard&) = delete;
-};
-
 ebpf_result_t
 ebpf_object_unpin_by_fd(fd_t fd, _In_z_ const char* path) noexcept;
 

@@ -1068,25 +1068,24 @@ TEST_CASE("thread namespace GET failure preserves output and committed selector"
     REQUIRE(bpf_map_get_fd_by_id(map_id(map.value)) < 0);
 }
 
-TEST_CASE("thread namespace guarded cleanup retains the selector after the operation", "[namespace][thread_namespace]")
+TEST_CASE("thread namespace terminal cleanup releases only the selector", "[namespace][thread_namespace]")
 {
     namespace_fixture fixture;
     REQUIRE(ebpf_set_thread_namespace(&namespace_a) == EBPF_SUCCESS);
-    auto handle = get_sync_device_handle();
-    {
-        ebpf_api_namespace_guard guard;
-        namespace_fd first(create_map());
-        clean_up_sync_device_handle();
-        {
-            ebpf_api_namespace_guard nested;
-            ebpf_service_thread_local_cleanup();
-        }
-        REQUIRE(get_sync_device_handle() == handle);
-        REQUIRE(ebpf_set_thread_namespace(&namespace_b) == EBPF_INVALID_STATE);
-        namespace_fd second(create_map());
-        REQUIRE(selected_namespace() == namespace_a);
+    namespace_fd map(create_map());
+    const auto id = map_id(map.value);
+    const bool service_cleanup = GENERATE(false, true);
+    if (service_cleanup) {
+        ebpf_service_thread_local_cleanup();
+    } else {
+        ebpf_api_thread_local_cleanup();
     }
-    REQUIRE(get_sync_device_handle() == handle);
+    REQUIRE(selected_namespace() == default_namespace);
+    REQUIRE(bpf_map_get_fd_by_id(id) < 0);
+    REQUIRE(ebpf_set_thread_namespace(&namespace_a) == EBPF_SUCCESS);
+    namespace_fd reopened(bpf_map_get_fd_by_id(id));
+    REQUIRE(reopened.value > 0);
+    REQUIRE(map_id(reopened.value) == id);
     REQUIRE(selected_namespace() == namespace_a);
 }
 

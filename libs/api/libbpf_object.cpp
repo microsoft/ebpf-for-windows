@@ -20,7 +20,6 @@ bpf_object__name(const struct bpf_object* object)
 int
 bpf_object__pin(struct bpf_object* obj, const char* path)
 {
-    ebpf_api_namespace_guard namespace_guard;
     int err;
 
     err = bpf_object__pin_maps(obj, path);
