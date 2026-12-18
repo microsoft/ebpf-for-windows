@@ -528,22 +528,20 @@ typedef struct _ebpf_map_information
     uint8_t data[1];
 } ebpf_map_information_t;
 
+#define EBPF_NATIVE_MAP_REUSE_STATUS_PRESENT 0x53554552u
+
 typedef struct _ebpf_operation_load_native_programs_reply
 {
     struct _ebpf_operation_header header;
     size_t program_handle_count;
     size_t map_handle_count;
-    // Map handles, program handles, then per-map pin ownership bytes.
-    // The entire reply is required before loading starts.
+    // Map handles followed by program handles.
+    // If the reply buffer has room for all map reuse-status bytes, they follow the handle arrays
+    // (one byte per map: 0 = created, 1 = reused). Legacy handle-only reply buffers remain supported.
+    // When space permits, EBPF_NATIVE_MAP_REUSE_STATUS_PRESENT follows the reuse-status bytes as a uint32_t.
+    // Clients must not use the status bytes for rollback unless this marker is present.
     uint8_t data[1];
 } ebpf_operation_load_native_programs_reply_t;
-
-typedef enum _ebpf_native_map_pin_ownership
-{
-    EBPF_NATIVE_MAP_PIN_NONE = 0,
-    EBPF_NATIVE_MAP_PIN_CREATED = 1,
-    EBPF_NATIVE_MAP_PIN_REUSED = 2,
-} ebpf_native_map_pin_ownership_t;
 
 typedef struct _ebpf_operation_program_test_run_request
 {

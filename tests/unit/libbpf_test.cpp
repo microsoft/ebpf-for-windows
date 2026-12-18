@@ -4199,27 +4199,34 @@ TEST_CASE("bpf_object__load with native automatic pin path rollback", "[libbpf]"
         Platform::_close(pinned_fd);
     };
 
-    check_pin(existing_outer->pin_path, bpf_map__fd(existing_outer), reuse_outer, true);
-    check_pin(existing_port->pin_path, bpf_map__fd(existing_port), reuse_port, true);
+    check_pin(existing_outer->pin_path, bpf_map__fd(existing_outer), true, reuse_outer);
+    check_pin(existing_port->pin_path, bpf_map__fd(existing_port), true, reuse_port);
     check_pin(explicit_path, collision_fd, true, true);
 
     if (reuse_outer) {
         REQUIRE(bpf_map__unpin(existing_outer, nullptr) == 0);
+    } else {
+        REQUIRE(ebpf_object_unpin(existing_outer->pin_path) == EBPF_SUCCESS);
     }
     if (reuse_port) {
         REQUIRE(bpf_map__unpin(existing_port, nullptr) == 0);
+    } else {
+        REQUIRE(ebpf_object_unpin(existing_port->pin_path) == EBPF_SUCCESS);
     }
     REQUIRE(ebpf_object_unpin(explicit_path) == EBPF_SUCCESS);
     Platform::_close(collision_fd);
 }
 
-TEST_CASE("native load rejects kernel counts that disagree with metadata", "[libbpf]")
+TEST_CASE("native handle-only reply size limit", "[libbpf]")
 {
     _test_helper_libbpf test_helper;
     test_helper.initialize();
 
-    const size_t map_count = GENERATE(size_t{0}, size_t{4});
-    const size_t program_count = GENERATE(size_t{0}, size_t{8184});
+    const size_t map_count = GENERATE(size_t{4}, size_t{5});
+    const size_t program_count = 8184;
+    const size_t reply_size = offsetof(ebpf_operation_load_native_programs_reply_t, data) +
+                              (map_count + program_count) * sizeof(ebpf_handle_t);
+    REQUIRE(reply_size + map_count + sizeof(uint32_t) > UINT16_MAX);
 
     bool programs_requested = false;
     auto original_handler = device_io_control_handler;
@@ -4236,6 +4243,7 @@ TEST_CASE("native load rejects kernel counts that disagree with metadata", "[lib
         auto* request = static_cast<ebpf_operation_header_t*>(input);
         if (input != nullptr && input_size >= sizeof(*request) && request->id == EBPF_OPERATION_LOAD_NATIVE_PROGRAMS) {
             programs_requested = true;
+            REQUIRE(output_size == reply_size);
             SetLastError(ERROR_ACCESS_DENIED);
             return FALSE;
         }
@@ -4256,8 +4264,8 @@ TEST_CASE("native load rejects kernel counts that disagree with metadata", "[lib
     std::vector<fd_t> program_fds(programs);
     REQUIRE(
         ebpf_object_load_native_by_fds("droppacket_um.dll", &maps, map_fds.data(), &programs, program_fds.data()) ==
-        EBPF_INVALID_ARGUMENT);
-    REQUIRE_FALSE(programs_requested);
+        (reply_size <= UINT16_MAX ? EBPF_ACCESS_DENIED : EBPF_ARITHMETIC_OVERFLOW));
+    REQUIRE(programs_requested == (reply_size <= UINT16_MAX));
 }
 
 // Test bpf() with the following command ids:

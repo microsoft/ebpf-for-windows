@@ -657,7 +657,7 @@ _ebpf_core_protocol_load_native_programs(
     size_t required_reply_length = 0;
     size_t map_handles_size = 0;
     size_t program_handles_size = 0;
-    uint8_t* map_pin_ownership = NULL;
+    uint8_t* map_reused = NULL;
     size_t pin_root_path_length = 0;
     char pin_root_path[EBPF_MAX_PIN_PATH_LENGTH];
 
@@ -723,19 +723,14 @@ _ebpf_core_protocol_load_native_programs(
         goto Done;
     }
 
-    {
-        size_t receipt_bytes = 0;
-        result = ebpf_safe_size_t_multiply(count_of_map_handles, sizeof(uint8_t), &receipt_bytes);
-        if (result == EBPF_SUCCESS) {
-            result = ebpf_safe_size_t_add(required_reply_length, receipt_bytes, &required_reply_length);
-        }
-        if (result != EBPF_SUCCESS) {
-            goto Done;
-        }
-    }
     if (required_reply_length > UINT16_MAX || reply_length < required_reply_length) {
         result = EBPF_INVALID_ARGUMENT;
         goto Done;
+    }
+
+    // Legacy callers allocate only the handle arrays. Emit reuse status only if the entire tail fits.
+    if (count_of_map_handles > 0 && reply_length - required_reply_length >= count_of_map_handles) {
+        map_reused = (uint8_t*)reply + required_reply_length;
     }
 
     if (count_of_map_handles) {
@@ -746,11 +741,6 @@ _ebpf_core_protocol_load_native_programs(
         }
         map_handles = ebpf_allocate_with_tag(map_handles_length, EBPF_POOL_TAG_CORE);
         if (map_handles == NULL) {
-            result = EBPF_NO_MEMORY;
-            goto Done;
-        }
-        map_pin_ownership = ebpf_allocate_with_tag(count_of_map_handles, EBPF_POOL_TAG_CORE);
-        if (map_pin_ownership == NULL) {
             result = EBPF_NO_MEMORY;
             goto Done;
         }
@@ -775,9 +765,9 @@ _ebpf_core_protocol_load_native_programs(
         (pin_root_path_length > 0) ? pin_root_path : NULL,
         count_of_map_handles,
         map_handles,
+        map_reused,
         count_of_program_handles,
-        program_handles,
-        map_pin_ownership);
+        program_handles);
     if (result != EBPF_SUCCESS) {
         goto Done;
     }
@@ -791,15 +781,14 @@ _ebpf_core_protocol_load_native_programs(
     if (program_handles) {
         memcpy(reply->data + map_handles_size, program_handles, program_handles_size);
     }
-    if (map_pin_ownership != NULL) {
-        memcpy(reply->data + map_handles_size + program_handles_size, map_pin_ownership, count_of_map_handles);
+    if (map_reused != NULL && reply_length - required_reply_length - count_of_map_handles >= sizeof(uint32_t)) {
+        uint32_t marker = EBPF_NATIVE_MAP_REUSE_STATUS_PRESENT;
+        memcpy(map_reused + count_of_map_handles, &marker, sizeof(marker));
     }
-    reply->header.length = (uint16_t)required_reply_length;
 
 Done:
     ebpf_free(map_handles);
     ebpf_free(program_handles);
-    ebpf_free(map_pin_ownership);
 
     EBPF_RETURN_RESULT(result);
 }

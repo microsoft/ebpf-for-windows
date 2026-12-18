@@ -235,7 +235,7 @@ class native_module
         CHECK(ebpf_native_test_restore_state(&id.Guid) == EBPF_SUCCESS);
         for (size_t index = 0; index < map_handles.size(); index++) {
             if (map_handles[index] != ebpf_handle_invalid) {
-                if (pin_ownership[index] == EBPF_NATIVE_MAP_PIN_CREATED) {
+                if (!map_reused[index]) {
                     auto path = pin_path(index);
                     auto result = ebpf_core_delete_pinning_if_matches(map_handles[index], &path);
                     CHECK((result == EBPF_SUCCESS || result == EBPF_KEY_NOT_FOUND));
@@ -262,9 +262,9 @@ class native_module
             "BPF:\\",
             map_handles.size(),
             map_handles.data(),
+            map_reused.data(),
             program_handles.size(),
-            program_handles.data(),
-            pin_ownership.data());
+            program_handles.data());
     }
 
     ebpf_native_test_snapshot_t
@@ -284,7 +284,7 @@ class native_module
 
     std::array<ebpf_handle_t, 3> map_handles{};
     std::array<ebpf_handle_t, 2> program_handles{};
-    std::array<uint8_t, 3> pin_ownership{};
+    std::array<uint8_t, 3> map_reused{};
 
   private:
     static NTSTATUS
@@ -396,19 +396,19 @@ raw_duplicate_load(const GUID& scope, const GUID& module_id)
     native_epoch epoch;
     std::array<ebpf_handle_t, 3> maps;
     std::array<ebpf_handle_t, 2> programs;
-    std::array<uint8_t, 3> ownership{};
+    std::array<uint8_t, 3> reused{};
     maps.fill(ebpf_handle_invalid);
     programs.fill(ebpf_handle_invalid);
     struct output_cleanup
     {
         std::array<ebpf_handle_t, 3>& maps;
         std::array<ebpf_handle_t, 2>& programs;
-        std::array<uint8_t, 3>& ownership;
+        std::array<uint8_t, 3>& reused;
         ~output_cleanup()
         {
             for (size_t index = 0; index < maps.size(); index++) {
                 if (maps[index] != ebpf_handle_invalid) {
-                    if (ownership[index] == EBPF_NATIVE_MAP_PIN_CREATED) {
+                    if (!reused[index]) {
                         auto path = pin_path(index);
                         auto result = ebpf_core_delete_pinning_if_matches(maps[index], &path);
                         CHECK((result == EBPF_SUCCESS || result == EBPF_KEY_NOT_FOUND));
@@ -422,9 +422,9 @@ raw_duplicate_load(const GUID& scope, const GUID& module_id)
                 }
             }
         }
-    } cleanup{maps, programs, ownership};
+    } cleanup{maps, programs, reused};
     auto result = ebpf_native_load_programs(
-        &scope, &module_id, "BPF:\\", maps.size(), maps.data(), programs.size(), programs.data(), ownership.data());
+        &scope, &module_id, "BPF:\\", maps.size(), maps.data(), reused.data(), programs.size(), programs.data());
     for (auto handle : maps) {
         REQUIRE(handle == ebpf_handle_invalid);
     }
@@ -750,10 +750,8 @@ TEST_CASE("namespace_native_internal_failure_rollback_and_fresh_module_retry", "
                 } else {
                     REQUIRE(result == EBPF_SUCCESS);
                     REQUIRE(target.faults == 1);
-                    REQUIRE(module.pin_ownership[0] == EBPF_NATIVE_MAP_PIN_REUSED);
-                    REQUIRE(
-                        module.pin_ownership[1] ==
-                        (test.replace ? EBPF_NATIVE_MAP_PIN_REUSED : EBPF_NATIVE_MAP_PIN_CREATED));
+                    REQUIRE(module.map_reused[0] == 1);
+                    REQUIRE(module.map_reused[1] == (test.replace ? 1 : 0));
                     check_loaded_graph(module, namespace_a);
                     reused.check(0x1111);
                     foreign.check(0x2222);

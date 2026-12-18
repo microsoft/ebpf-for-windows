@@ -1741,45 +1741,6 @@ ebpf_object_unpin_by_fd(fd_t fd, _In_z_ const char* path) noexcept
     return _ebpf_object_unpin(handle, path);
 }
 
-struct ebpf_native_pin_rollback
-{
-    std::array<char, EBPF_MAX_PIN_PATH_LENGTH> path{};
-    ebpf_handle_t handle = ebpf_handle_invalid;
-    uint8_t ownership = EBPF_NATIVE_MAP_PIN_NONE;
-};
-
-static ebpf_result_t
-_ebpf_prepare_native_pin_rollback(const std::vector<ebpf_map_t*>& maps, std::vector<ebpf_native_pin_rollback>& rollback)
-{
-    rollback.resize(maps.size());
-    for (size_t index = 0; index < maps.size(); ++index) {
-        if (maps[index]->map_definition.pinning != LIBBPF_PIN_BY_NAME) {
-            continue;
-        }
-        if (maps[index]->pin_path == nullptr ||
-            ebpf_canonicalize_path(rollback[index].path.data(), rollback[index].path.size(), maps[index]->pin_path) !=
-                ERROR_SUCCESS) {
-            return EBPF_INVALID_OBJECT;
-        }
-    }
-    return EBPF_SUCCESS;
-}
-
-static void
-_ebpf_rollback_native_pins(const std::vector<ebpf_native_pin_rollback>& rollback) noexcept
-{
-    for (const auto& pin : rollback) {
-        if (pin.ownership != EBPF_NATIVE_MAP_PIN_CREATED || pin.handle == ebpf_handle_invalid || pin.path[0] == 0) {
-            continue;
-        }
-        ebpf_result_t result = ebpf_object_unpin(pin.path.data());
-        if (result != EBPF_SUCCESS && result != EBPF_KEY_NOT_FOUND) {
-            EBPF_LOG_MESSAGE_UINT64(
-                EBPF_TRACELOG_LEVEL_ERROR, EBPF_TRACELOG_KEYWORD_API, "Native pin rollback failed", result);
-        }
-    }
-}
-
 void
 ebpf_object_unpin_cleanup(_In_z_ const char* path) noexcept
 {
@@ -2872,7 +2833,6 @@ _initialize_ebpf_object_native(
     _In_reads_opt_(count_of_maps) ebpf_handle_t* map_handles,
     size_t count_of_programs,
     _In_reads_opt_(count_of_programs) ebpf_handle_t* program_handles,
-    const std::vector<ebpf_native_pin_rollback>& rollback,
     _Inout_ ebpf_object_t& object) NO_EXCEPT_TRY
 {
     EBPF_LOG_ENTRY();
@@ -2889,16 +2849,6 @@ _initialize_ebpf_object_native(
     result = _initialize_ebpf_programs_native(count_of_programs, program_handles, object.programs);
     if (result != EBPF_SUCCESS) {
         goto Exit;
-    }
-
-    for (size_t index = 0; index < object.maps.size(); ++index) {
-        char configured_path[EBPF_MAX_PIN_PATH_LENGTH];
-        object.maps[index]->pinned =
-            rollback[index].ownership != EBPF_NATIVE_MAP_PIN_NONE && object.maps[index]->pin_path != nullptr &&
-            ebpf_canonicalize_path(configured_path, sizeof(configured_path), object.maps[index]->pin_path) ==
-                ERROR_SUCCESS &&
-            strcmp(configured_path, rollback[index].path.data()) == 0;
-        object.maps[index]->reused = rollback[index].ownership == EBPF_NATIVE_MAP_PIN_REUSED;
     }
 
     result = _initialize_ebpf_maps_native(count_of_maps, map_handles, object.maps);
@@ -2959,7 +2909,6 @@ Exit:
                 ebpf_object_unpin_cleanup(map->pin_path);
             }
         }
-        _ebpf_rollback_native_pins(rollback);
         clean_up_ebpf_programs(object.programs);
         clean_up_ebpf_maps(object.maps);
     }
@@ -4438,8 +4387,7 @@ _load_native_programs(
     size_t count_of_maps,
     _Outptr_result_buffer_maybenull_(count_of_maps) ebpf_handle_t** map_handles,
     size_t count_of_programs,
-    _Outptr_result_buffer_maybenull_(count_of_programs) ebpf_handle_t** program_handles,
-    std::vector<ebpf_native_pin_rollback>& rollback) noexcept(false)
+    _Outptr_result_buffer_maybenull_(count_of_programs) ebpf_handle_t** program_handles) noexcept(false)
 {
     EBPF_LOG_ENTRY();
     ebpf_assert(module_id);
@@ -4460,35 +4408,12 @@ _load_native_programs(
     size_t pin_root_path_size = pin_root_path ? strlen(pin_root_path) : 0;
     size_t request_size = 0;
     uint16_t reply_size = 0;
-    size_t handles_reply_size = 0;
-    size_t receipt_bytes = 0;
-    uint32_t actual_reply_size = 0;
-    auto invoke_native = [&]() -> uint32_t {
-        ebpf_handle_t device = get_sync_device_handle();
-        if (device == ebpf_handle_invalid) {
-            uint32_t status = GetLastError();
-            return status != ERROR_SUCCESS ? status : ERROR_INVALID_HANDLE;
-        }
-        actual_reply_size = 0;
-        return Platform::DeviceIoControl(
-                   device,
-                   IOCTL_EBPF_CTL_METHOD_BUFFERED,
-                   request_buffer.data(),
-                   static_cast<uint32_t>(request_buffer.size()),
-                   reply_buffer.data(),
-                   static_cast<uint32_t>(reply_buffer.size()),
-                   &actual_reply_size,
-                   nullptr)
-                   ? ERROR_SUCCESS
-                   : GetLastError();
-    };
 
-    if (rollback.size() != count_of_maps) {
-        return EBPF_INVALID_ARGUMENT;
-    }
     if (pin_root_path_size >= EBPF_MAX_PIN_PATH_LENGTH) {
-        return EBPF_INVALID_ARGUMENT;
+        result = EBPF_INVALID_ARGUMENT;
+        goto Done;
     }
+
     result = ebpf_safe_size_t_add(
         offsetof(ebpf_operation_load_native_programs_request_t, pin_root_path), pin_root_path_size, &request_size);
     if (result != EBPF_SUCCESS) {
@@ -4499,6 +4424,7 @@ _load_native_programs(
     if (result != EBPF_SUCCESS) {
         goto Done;
     }
+
     result = ebpf_safe_size_t_multiply(count_of_programs, sizeof(ebpf_handle_t), &program_handles_size);
     if (result != EBPF_SUCCESS) {
         goto Done;
@@ -4514,16 +4440,10 @@ _load_native_programs(
     if (result != EBPF_SUCCESS) {
         goto Done;
     }
-    handles_reply_size = buffer_size;
-    result = ebpf_safe_size_t_multiply(count_of_maps, sizeof(uint8_t), &receipt_bytes);
-    if (result == EBPF_SUCCESS) {
-        result = ebpf_safe_size_t_add(buffer_size, receipt_bytes, &buffer_size);
-    }
-    if (result != EBPF_SUCCESS || buffer_size > UINT16_MAX) {
-        result = EBPF_ARITHMETIC_OVERFLOW;
+    result = ebpf_safe_size_t_to_uint16(buffer_size, &reply_size);
+    if (result != EBPF_SUCCESS) {
         goto Done;
     }
-    reply_size = static_cast<uint16_t>(buffer_size);
 
     if (count_of_maps > 0) {
         *map_handles = (ebpf_handle_t*)ebpf_allocate_with_tag(map_handles_size, EBPF_POOL_TAG_DEFAULT);
@@ -4535,7 +4455,6 @@ _load_native_programs(
             result = EBPF_NO_MEMORY;
             goto Done;
         }
-        std::fill_n(*map_handles, count_of_maps, ebpf_handle_invalid);
     }
 
     if (count_of_programs > 0) {
@@ -4548,7 +4467,6 @@ _load_native_programs(
             result = EBPF_NO_MEMORY;
             goto Done;
         }
-        std::fill_n(*program_handles, count_of_programs, ebpf_handle_invalid);
     }
 
     request_buffer.resize(request_size);
@@ -4569,15 +4487,15 @@ _load_native_programs(
             pin_root_path_size);
     }
 
-    error = invoke_native();
+    error = invoke_ioctl(request_buffer, reply_buffer);
     if (error != ERROR_SUCCESS) {
         result = win32_error_code_to_ebpf_result(error);
-        EBPF_LOG_WIN32_GUID_API_FAILURE(EBPF_TRACELOG_KEYWORD_API, module_id, invoke_native);
+        EBPF_LOG_WIN32_GUID_API_FAILURE(EBPF_TRACELOG_KEYWORD_API, module_id, invoke_ioctl);
         goto Done;
     }
 
-    if (actual_reply_size < handles_reply_size || reply->map_handle_count != count_of_maps ||
-        reply->program_handle_count != count_of_programs) {
+    ebpf_assert(reply->header.id == ebpf_operation_id_t::EBPF_OPERATION_LOAD_NATIVE_PROGRAMS);
+    if (reply->map_handle_count != count_of_maps || reply->program_handle_count != count_of_programs) {
         result = EBPF_FAILED;
         EBPF_LOG_MESSAGE(
             EBPF_TRACELOG_LEVEL_ERROR,
@@ -4592,49 +4510,9 @@ _load_native_programs(
     if (*program_handles != nullptr) {
         memcpy(*program_handles, reply->data + map_handles_size, program_handles_size);
     }
-    if (actual_reply_size != buffer_size) {
-        result = EBPF_INVALID_ARGUMENT;
-        goto Done;
-    }
-    for (size_t index = 0; index < count_of_maps; ++index) {
-        rollback[index].handle = (*map_handles)[index];
-        uint8_t ownership = reply->data[handles_size + index];
-        if (ownership != EBPF_NATIVE_MAP_PIN_NONE && ownership != EBPF_NATIVE_MAP_PIN_CREATED &&
-            ownership != EBPF_NATIVE_MAP_PIN_REUSED) {
-            result = EBPF_INVALID_ARGUMENT;
-            continue;
-        }
-        rollback[index].ownership = ownership;
-    }
-    if (result != EBPF_SUCCESS) {
-        goto Done;
-    }
-    if (reply->header.id != request->header.id || reply->header.length != buffer_size) {
-        result = EBPF_INVALID_ARGUMENT;
-        goto Done;
-    }
     EBPF_RETURN_RESULT(EBPF_SUCCESS);
 
 Done:
-    _ebpf_rollback_native_pins(rollback);
-    for (auto& pin : rollback) {
-        pin.handle = ebpf_handle_invalid;
-        pin.ownership = EBPF_NATIVE_MAP_PIN_NONE;
-    }
-    if (*map_handles) {
-        for (size_t index = 0; index < count_of_maps; ++index) {
-            if ((*map_handles)[index] != 0 && (*map_handles)[index] != ebpf_handle_invalid) {
-                Platform::CloseHandle((*map_handles)[index]);
-            }
-        }
-    }
-    if (*program_handles) {
-        for (size_t index = 0; index < count_of_programs; ++index) {
-            if ((*program_handles)[index] != 0 && (*program_handles)[index] != ebpf_handle_invalid) {
-                Platform::CloseHandle((*program_handles)[index]);
-            }
-        }
-    }
     ebpf_free(*map_handles);
     *map_handles = nullptr;
     ebpf_free(*program_handles);
@@ -4667,9 +4545,7 @@ _ebpf_object_load_native(
     _Inout_ size_t* count_of_maps,
     _Outptr_result_buffer_all_maybenull_(*count_of_maps) ebpf_handle_t** map_handles,
     _Inout_ size_t* count_of_programs,
-    _Outptr_result_buffer_all_maybenull_(*count_of_programs) ebpf_handle_t** program_handles,
-    std::vector<ebpf_native_pin_rollback>& rollback,
-    size_t expected_program_count) NO_EXCEPT_TRY
+    _Outptr_result_buffer_all_maybenull_(*count_of_programs) ebpf_handle_t** program_handles) NO_EXCEPT_TRY
 {
     EBPF_LOG_ENTRY();
 
@@ -4776,9 +4652,6 @@ _ebpf_object_load_native(
         if (*count_of_maps < real_count_of_maps || *count_of_programs < real_count_of_programs) {
             result = EBPF_NO_MEMORY;
         }
-        if (real_count_of_maps != rollback.size() || real_count_of_programs != expected_program_count) {
-            result = EBPF_INVALID_ARGUMENT;
-        }
 
         *count_of_maps = real_count_of_maps;
         *count_of_programs = real_count_of_programs;
@@ -4793,8 +4666,7 @@ _ebpf_object_load_native(
             real_count_of_maps,
             map_handles,
             real_count_of_programs,
-            program_handles,
-            rollback);
+            program_handles);
         if (result != EBPF_SUCCESS) {
             EBPF_LOG_MESSAGE_STRING(
                 EBPF_TRACELOG_LEVEL_ERROR,
@@ -4859,32 +4731,14 @@ ebpf_object_load_native_by_fds(
     ebpf_handle_t native_module_handle;
     ebpf_handle_t* map_handles = nullptr;
     ebpf_handle_t* program_handles = nullptr;
-    std::unique_ptr<ebpf_object_t, decltype(&_delete_ebpf_object)> metadata(new ebpf_object_t, _delete_ebpf_object);
-    const char* error_message = nullptr;
-    ebpf_result_t result = _initialize_ebpf_object_from_native_file(file_name, nullptr, *metadata, &error_message);
-    ebpf_free_string(error_message);
-    if (result != EBPF_SUCCESS) {
-        EBPF_RETURN_RESULT(result);
-    }
-    std::vector<ebpf_native_pin_rollback> rollback;
-    result = _ebpf_prepare_native_pin_rollback(metadata->maps, rollback);
+
+    ebpf_result_t result = _ebpf_object_load_native(
+        file_name, nullptr, &native_module_handle, count_of_maps, &map_handles, count_of_programs, &program_handles);
     if (result != EBPF_SUCCESS) {
         EBPF_RETURN_RESULT(result);
     }
 
-    result = _ebpf_object_load_native(
-        file_name,
-        nullptr,
-        &native_module_handle,
-        count_of_maps,
-        &map_handles,
-        count_of_programs,
-        &program_handles,
-        rollback,
-        metadata->programs.size());
-    if (result != EBPF_SUCCESS) {
-        EBPF_RETURN_RESULT(result);
-    }
+    Platform::CloseHandle(native_module_handle);
 
     __analysis_assume(*count_of_maps == 0 || map_handles != nullptr);
     for (int i = 0; i < *count_of_maps; i++) {
@@ -4907,7 +4761,6 @@ ebpf_object_load_native_by_fds(
     }
 
     if (result != EBPF_SUCCESS) {
-        _ebpf_rollback_native_pins(rollback);
         if (map_fds != nullptr) {
             for (int i = 0; i < *count_of_maps; i++) {
                 if (map_fds[i] != ebpf_fd_invalid) {
@@ -4929,7 +4782,6 @@ ebpf_object_load_native_by_fds(
 
     _ebpf_free_handles(*count_of_maps, map_handles);
     _ebpf_free_handles(*count_of_programs, program_handles);
-    Platform::CloseHandle(native_module_handle);
 
     EBPF_RETURN_RESULT(result);
 }
@@ -4948,14 +4800,9 @@ _ebpf_program_load_native(
     ebpf_handle_t native_module_handle = ebpf_handle_invalid;
     ebpf_handle_t* map_handles = nullptr;
     ebpf_handle_t* program_handles = nullptr;
-    size_t count_of_maps = object->maps.size();
-    size_t count_of_programs = object->programs.size();
-    std::vector<ebpf_native_pin_rollback> rollback;
+    size_t count_of_maps = SIZE_MAX;
+    size_t count_of_programs = SIZE_MAX;
 
-    result = _ebpf_prepare_native_pin_rollback(object->maps, rollback);
-    if (result != EBPF_SUCCESS) {
-        EBPF_RETURN_RESULT(result);
-    }
     try {
         result = _validate_native_map_pin_paths(*object);
         if (result != EBPF_SUCCESS) {
@@ -4969,15 +4816,13 @@ _ebpf_program_load_native(
             &count_of_maps,
             &map_handles,
             &count_of_programs,
-            &program_handles,
-            rollback,
-            object->programs.size());
+            &program_handles);
         if (result != EBPF_SUCCESS) {
             EBPF_RETURN_RESULT(result);
         }
 
         result = _initialize_ebpf_object_native(
-            native_module_handle, count_of_maps, map_handles, count_of_programs, program_handles, rollback, *object);
+            native_module_handle, count_of_maps, map_handles, count_of_programs, program_handles, *object);
         if (result != EBPF_SUCCESS) {
             EBPF_LOG_MESSAGE_STRING(
                 EBPF_TRACELOG_LEVEL_ERROR,

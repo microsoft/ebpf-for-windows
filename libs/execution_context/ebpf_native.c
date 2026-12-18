@@ -2662,9 +2662,9 @@ ebpf_native_load_programs(
     _In_opt_z_ const char* pin_root_path,
     size_t count_of_map_handles,
     _Out_writes_opt_(count_of_map_handles) ebpf_handle_t* map_handles,
+    _Out_writes_opt_(count_of_map_handles) uint8_t* map_reused,
     size_t count_of_program_handles,
-    _Out_writes_(count_of_program_handles) ebpf_handle_t* program_handles,
-    _Out_writes_opt_(count_of_map_handles) uint8_t* map_pin_ownership)
+    _Out_writes_(count_of_program_handles) ebpf_handle_t* program_handles)
 {
     EBPF_LOG_ENTRY();
     ebpf_result_t result;
@@ -2792,12 +2792,10 @@ ebpf_native_load_programs(
     ebpf_assert(count_of_program_handles == instance.program_count);
 
     for (int i = 0; i < count_of_map_handles; i++) {
-        if (map_pin_ownership != NULL) {
-            map_pin_ownership[i] = !instance.maps[i].pinned  ? EBPF_NATIVE_MAP_PIN_NONE
-                                   : instance.maps[i].reused ? EBPF_NATIVE_MAP_PIN_REUSED
-                                                             : EBPF_NATIVE_MAP_PIN_CREATED;
-        }
         map_handles[i] = instance.maps[i].handle;
+        if (map_reused != NULL) {
+            map_reused[i] = instance.maps[i].reused ? 1 : 0;
+        }
         instance.maps[i].handle = ebpf_handle_invalid;
     }
 

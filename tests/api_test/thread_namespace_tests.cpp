@@ -1108,7 +1108,7 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "thread namespace native client failure preserves reused pins and removes owned pins",
+    "thread namespace native client failure retains published pins in their namespace",
     "[namespace][thread_namespace][native]")
 {
     namespace_fixture fixture;
@@ -1134,6 +1134,12 @@ TEST_CASE(
         definition.type, "reuse_control", definition.key_size, definition.value_size, definition.max_entries, nullptr));
     REQUIRE(existing.value > 0);
     REQUIRE(bpf_obj_pin(existing.value, reused_path.c_str()) == 0);
+    REQUIRE(ebpf_set_thread_namespace(&namespace_b) == EBPF_SUCCESS);
+    namespace_fd foreign(create_map());
+    for (const auto& path : paths) {
+        REQUIRE(bpf_obj_pin(foreign.value, path.c_str()) == 0);
+    }
+    REQUIRE(ebpf_set_thread_namespace(&namespace_a) == EBPF_SUCCESS);
     bool kernel_loaded = false, injected = false;
     {
         ioctl_override override;
@@ -1163,14 +1169,21 @@ TEST_CASE(
     REQUIRE(injected);
     for (const auto& path : paths) {
         namespace_fd opened(bpf_obj_get(path.c_str()));
+        REQUIRE(opened.value > 0);
         if (path == reused_path) {
-            REQUIRE(opened.value > 0);
             REQUIRE(map_id(opened.value) == map_id(existing.value));
         } else {
-            REQUIRE(opened.value < 0);
+            REQUIRE(map_id(opened.value) != map_id(foreign.value));
         }
+        REQUIRE(ebpf_object_unpin(path.c_str()) == EBPF_SUCCESS);
     }
-    REQUIRE(ebpf_object_unpin(reused_path.c_str()) == EBPF_SUCCESS);
+    REQUIRE(ebpf_set_thread_namespace(&namespace_b) == EBPF_SUCCESS);
+    for (const auto& path : paths) {
+        namespace_fd opened(bpf_obj_get(path.c_str()));
+        REQUIRE(opened.value > 0);
+        REQUIRE(map_id(opened.value) == map_id(foreign.value));
+        REQUIRE(ebpf_object_unpin(path.c_str()) == EBPF_SUCCESS);
+    }
 }
 
 TEST_CASE("thread namespace malformed protocol requests preserve request context", "[namespace][thread_namespace]")
