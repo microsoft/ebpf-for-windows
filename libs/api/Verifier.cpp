@@ -412,6 +412,28 @@ _get_map_names(
 static void
 _preprocess_btf_resolved_functions(std::istream& stream, _In_z_ const char* stream_name);
 
+// Read the programs in an ELF file. Like libbpf, an ELF file that contains maps but no programs is valid, and results
+// in an empty list of programs unless a specific section was requested. prevail::read_elf() reports such a file as
+// "No executable sections", but only after it has successfully parsed and validated everything else in the file,
+// including the maps, so only that specific error is converted into an empty list.
+static std::vector<prevail::RawProgram>
+_read_elf_programs(
+    std::istream& input_stream,
+    const std::string& path,
+    const std::string& desired_section,
+    const prevail::VerifierOptions& options,
+    _In_ const prevail::ebpf_platform_t* platform) noexcept(false)
+{
+    try {
+        return prevail::read_elf(input_stream, path, desired_section, std::string(), options, platform);
+    } catch (const prevail::UnmarshalError& error) {
+        if (desired_section.empty() && std::string_view(error.what()) == "No executable sections") {
+            return {};
+        }
+        throw;
+    }
+}
+
 _Must_inspect_result_ ebpf_result_t
 load_byte_code(
     std::variant<std::string, std::vector<uint8_t>>& file_or_buffer,
@@ -494,12 +516,7 @@ load_byte_code(
         clear_program_info_cache();
         _preprocess_btf_resolved_functions(elf_stream, object_name.c_str());
 
-        raw_programs = read_elf(elf_stream, object_name, section_name_string, "", verifier_options, platform);
-
-        if (raw_programs.size() == 0) {
-            result = EBPF_ELF_PARSING_FAILED;
-            goto Exit;
-        }
+        raw_programs = _read_elf_programs(elf_stream, object_name, section_name_string, verifier_options, platform);
 
         for (auto& raw_program : raw_programs) {
             program = (ebpf_program_t*)ebpf_allocate_with_tag(sizeof(ebpf_program_t), EBPF_POOL_TAG_DEFAULT);
@@ -690,8 +707,8 @@ ebpf_api_elf_enumerate_programs(
 
         _preprocess_btf_resolved_functions(file_stream, file);
 
-        auto raw_programs = prevail::read_elf(
-            file_stream, file, section ? std::string(section) : std::string(), string(), verifier_options, platform);
+        auto raw_programs = _read_elf_programs(
+            file_stream, file, section ? std::string(section) : std::string(), verifier_options, platform);
         for (const auto& raw_program : raw_programs) {
             info = (ebpf_api_program_info_t*)ebpf_allocate_with_tag(sizeof(*info), EBPF_POOL_TAG_DEFAULT);
             if (info == nullptr) {
