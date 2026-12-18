@@ -34,7 +34,7 @@ extern "C"
      * @brief Load native module driver and bind to the native module.
      *
      * @param[in] service_name Name of the service for the native module.
-     * @param[in] service_name_length Length of service_name.
+     * @param[in] service_name_length Length of service_name in bytes.
      * @param[in] module_id Identifier of the native eBPF module to load.
      * @param[out] module_handle Handle to the loaded native module.
      * @param[out] count_of_maps Count of maps in the native module.
@@ -49,7 +49,7 @@ extern "C"
      */
     _Must_inspect_result_ ebpf_result_t
     ebpf_native_load(
-        _In_reads_(service_name_length) const wchar_t* service_name,
+        _In_reads_bytes_(service_name_length) const wchar_t* service_name,
         uint16_t service_name_length,
         _In_ const GUID* module_id,
         _Out_ ebpf_handle_t* module_handle,
@@ -60,6 +60,7 @@ extern "C"
      * @brief Load programs, create maps and resolve map and helper addresses for
      *  already loaded native module.
      *
+     * @param[in] namespace_id Namespace captured for the object-creation request.
      * @param[in] module_id Identifier of the native eBPF module to load programs
      *  and maps from.
      * @param[in] pin_root_path Optional root path (UTF-8, null terminated) used as the prefix when
@@ -80,6 +81,7 @@ extern "C"
      */
     _Must_inspect_result_ ebpf_result_t
     ebpf_native_load_programs(
+        _In_ const GUID* namespace_id,
         _In_ const GUID* module_id,
         _In_opt_z_ const char* pin_root_path,
         size_t count_of_map_handles,

@@ -50,6 +50,7 @@ enum : uint32_t
 #include "windows_platform_common.hpp"
 
 #include <algorithm>
+#include <array>
 #include <codecvt>
 #include <cstdint>
 #include <fcntl.h>
@@ -72,6 +73,18 @@ _Guarded_by_(_ebpf_state_mutex) static std::map<ebpf_handle_t, ebpf_program_t*> 
 _Guarded_by_(_ebpf_state_mutex) static std::map<ebpf_handle_t, ebpf_map_t*> _ebpf_maps;
 _Guarded_by_(_ebpf_state_mutex) static std::vector<ebpf_object_t*> _ebpf_objects;
 static std::mutex _ebpf_ring_mapping_mutex;
+
+_Must_inspect_result_ ebpf_result_t
+ebpf_set_thread_namespace(_In_ const GUID* namespace_guid) noexcept
+{
+    return set_thread_namespace(namespace_guid);
+}
+
+_Must_inspect_result_ ebpf_result_t
+ebpf_get_thread_namespace(_Out_ GUID* namespace_guid) noexcept
+{
+    return get_thread_namespace(namespace_guid);
+}
 
 typedef struct _ebpf_ring_buffer_user_mapping
 {
@@ -299,6 +312,7 @@ ebpf_api_terminate() noexcept
 {
     clear_ebpf_provider_data();
     _clean_up_ebpf_objects();
+    ebpf_api_thread_local_cleanup();
     clean_up_async_device_handle();
 #if !defined(CONFIG_BPF_JIT_DISABLED) || !defined(CONFIG_BPF_INTERPRETER_DISABLED)
     clean_up_rpc_binding();
@@ -1661,15 +1675,14 @@ ebpf_object_pin(fd_t fd, _In_z_ const char* path) NO_EXCEPT_TRY
         EBPF_RETURN_RESULT(result);
     }
     request->handle = handle;
+    request->action = EBPF_PINNING_ACTION_PIN;
     std::copy(canonical_path, canonical_path + path_length, request->path);
-    result = win32_error_code_to_ebpf_result(invoke_ioctl(request_buffer));
-
-    EBPF_RETURN_RESULT(result);
+    EBPF_RETURN_RESULT(win32_error_code_to_ebpf_result(invoke_ioctl(request_buffer)));
 }
 CATCH_NO_MEMORY_EBPF_RESULT
 
-_Must_inspect_result_ ebpf_result_t
-ebpf_object_unpin(_In_z_ const char* path) NO_EXCEPT_TRY
+static ebpf_result_t
+_ebpf_object_unpin(ebpf_handle_t handle, _In_z_ const char* path) NO_EXCEPT_TRY
 {
     EBPF_LOG_ENTRY();
     ebpf_assert(path);
@@ -1696,17 +1709,47 @@ ebpf_object_unpin(_In_z_ const char* path) NO_EXCEPT_TRY
     if (result != EBPF_SUCCESS) {
         EBPF_RETURN_RESULT(result);
     }
-    request->handle = UINT64_MAX;
+    request->handle = handle;
+    request->action = EBPF_PINNING_ACTION_UNPIN;
     std::copy(canonical_path, canonical_path + path_length, request->path);
     EBPF_RETURN_RESULT(win32_error_code_to_ebpf_result(invoke_ioctl(request_buffer)));
 }
 CATCH_NO_MEMORY_EBPF_RESULT
 
 _Must_inspect_result_ ebpf_result_t
+ebpf_object_unpin(_In_z_ const char* path) noexcept
+{
+    return _ebpf_object_unpin(ebpf_handle_invalid, path);
+}
+
+ebpf_result_t
+ebpf_object_unpin_by_fd(fd_t fd, _In_z_ const char* path) noexcept
+{
+    if (fd <= 0) {
+        return EBPF_INVALID_FD;
+    }
+    ebpf_handle_t handle = _get_handle_from_file_descriptor(fd);
+    if (handle == ebpf_handle_invalid) {
+        return EBPF_INVALID_FD;
+    }
+    return _ebpf_object_unpin(handle, path);
+}
+
+void
+ebpf_object_unpin_cleanup(_In_z_ const char* path) noexcept
+{
+    ebpf_result_t result = ebpf_object_unpin(path);
+    if (result != EBPF_SUCCESS && result != EBPF_OBJECT_NOT_FOUND && result != EBPF_KEY_NOT_FOUND) {
+        EBPF_LOG_MESSAGE_UINT64(EBPF_TRACELOG_LEVEL_ERROR, EBPF_TRACELOG_KEYWORD_API, "Pin rollback failed", result);
+    }
+}
+
+_Must_inspect_result_ ebpf_result_t
 ebpf_map_pin(_In_ struct bpf_map* map, _In_opt_z_ const char* path) NO_EXCEPT_TRY
 {
     EBPF_LOG_ENTRY();
     ebpf_assert(map);
+    ebpf_result_t result;
     if (map->pin_path == nullptr && path == nullptr) {
         EBPF_RETURN_RESULT(EBPF_INVALID_ARGUMENT);
     }
@@ -1722,15 +1765,16 @@ ebpf_map_pin(_In_ struct bpf_map* map, _In_opt_z_ const char* path) NO_EXCEPT_TR
         if (map->pin_path != nullptr && strcmp(path, map->pin_path) != 0) {
             EBPF_RETURN_RESULT(EBPF_INVALID_ARGUMENT);
         }
-        ebpf_free(map->pin_path);
-        map->pin_path = cxplat_duplicate_string(path);
         if (map->pin_path == nullptr) {
-            EBPF_RETURN_RESULT(EBPF_NO_MEMORY);
+            map->pin_path = cxplat_duplicate_string(path);
+            if (map->pin_path == nullptr) {
+                EBPF_RETURN_RESULT(EBPF_NO_MEMORY);
+            }
         }
     }
     assert(map->map_handle != ebpf_handle_invalid);
     assert(map->map_fd > 0);
-    ebpf_result_t result = ebpf_object_pin(map->map_fd, map->pin_path);
+    result = ebpf_object_pin(map->map_fd, map->pin_path);
     if (result == EBPF_SUCCESS) {
         map->pinned = true;
     }
@@ -1774,6 +1818,7 @@ ebpf_map_unpin(_In_ struct bpf_map* map, _In_opt_z_ const char* path) NO_EXCEPT_
 {
     EBPF_LOG_ENTRY();
     ebpf_assert(map);
+    ebpf_result_t result;
     if (map->pin_path != nullptr) {
         // If pin path is already set, the pin path provided now should be same
         // as the one previously set.
@@ -1787,7 +1832,7 @@ ebpf_map_unpin(_In_ struct bpf_map* map, _In_opt_z_ const char* path) NO_EXCEPT_
     assert(map->map_handle != ebpf_handle_invalid);
     assert(map->map_fd > 0);
 
-    ebpf_result_t result = ebpf_object_unpin(path);
+    result = ebpf_object_unpin_by_fd(map->map_fd, path);
     if (result == EBPF_SUCCESS) {
         map->pinned = false;
     }
@@ -2345,6 +2390,10 @@ ebpf_api_get_pinned_map_info(
         if (result != EBPF_SUCCESS) {
             goto Exit;
         }
+        if (reply_length > UINT16_MAX) {
+            result = EBPF_ARITHMETIC_OVERFLOW;
+            goto Exit;
+        }
 
         try {
             reply_buffer.resize(reply_length);
@@ -2585,6 +2634,10 @@ _initialize_ebpf_maps_native(
     ebpf_result_t result = EBPF_SUCCESS;
     ebpf_map_t* map = nullptr;
 
+    if (count_of_maps != maps.size()) {
+        return EBPF_INVALID_ARGUMENT;
+    }
+
     for (int i = 0; i < count_of_maps; i++) {
         if (map_handles[i] == ebpf_handle_invalid) {
             result = EBPF_INVALID_ARGUMENT;
@@ -2741,14 +2794,14 @@ _initialize_ebpf_programs_native(
             result = EBPF_NO_MEMORY;
             goto Exit;
         }
+        program->handle = program_handles[i];
+        program_handles[i] = ebpf_handle_invalid;
         if (program->flags != 0) {
             result = ebpf_program_set_flags(program->fd, program->flags);
             if (result != EBPF_SUCCESS) {
                 goto Exit;
             }
         }
-        program->handle = program_handles[i];
-        program_handles[i] = ebpf_handle_invalid;
         program->program_type = info.type_uuid;
         program->attach_type = info.attach_type_uuid;
 
@@ -2756,9 +2809,6 @@ _initialize_ebpf_programs_native(
     }
 
 Exit:
-    if (result != EBPF_SUCCESS) {
-        clean_up_ebpf_programs(programs);
-    }
     EBPF_RETURN_RESULT(result);
 }
 CATCH_NO_MEMORY_EBPF_RESULT
@@ -2843,7 +2893,7 @@ Exit:
             // Another load may have reused automatic pins after the kernel published them.
             if (map->pinned && map->map_definition.pinning != LIBBPF_PIN_BY_NAME) {
                 // Initialization can fail before this map has a user-mode fd.
-                ebpf_assert_success(ebpf_object_unpin(map->pin_path));
+                ebpf_object_unpin_cleanup(map->pin_path);
             }
         }
         clean_up_ebpf_programs(object.programs);
@@ -3781,7 +3831,7 @@ _ebpf_object_reuse_map(_Inout_ ebpf_map_t* map) NO_EXCEPT_TRY
     fd_t map_fd = ebpf_fd_invalid;
     result = ebpf_object_get(map->pin_path, &map_fd);
     if (result != EBPF_SUCCESS) {
-        EBPF_RETURN_RESULT(EBPF_SUCCESS);
+        EBPF_RETURN_RESULT((result == EBPF_OBJECT_NOT_FOUND || result == EBPF_KEY_NOT_FOUND) ? EBPF_SUCCESS : result);
     }
 
     // Recursively validate that the map definition matches with the existing
@@ -3839,6 +3889,12 @@ _Requires_lock_not_held_(_ebpf_state_mutex) static ebpf_result_t
             break;
         }
         map->map_fd = _create_file_descriptor_for_handle(map->map_handle);
+        if (map->map_fd == ebpf_fd_invalid) {
+            Platform::CloseHandle(map->map_handle);
+            map->map_handle = ebpf_handle_invalid;
+            result = EBPF_NO_MEMORY;
+            break;
+        }
 
         // If pin_path is set and the map is not yet pinned, pin it now.
         if (map->pin_path && !map->pinned) {
@@ -3866,7 +3922,8 @@ _Requires_lock_not_held_(_ebpf_state_mutex) static ebpf_result_t
         // Unpin all the maps which have been auto-pinned above.
         for (auto& map : object->maps) {
             if (map->pin_path && map->pinned && !map->reused) {
-                ebpf_assert_success(ebpf_map_unpin(map, nullptr));
+                ebpf_object_unpin_cleanup(map->pin_path);
+                map->pinned = false;
             }
         }
         clean_up_ebpf_maps(object->maps);
@@ -4012,7 +4069,10 @@ ebpf_program_load_bytes(
 
     *program_fd = (result == EBPF_SUCCESS) ? _create_file_descriptor_for_handle(program_handle) : ebpf_fd_invalid;
     if (*program_fd == ebpf_fd_invalid) {
-        CloseHandle(program_handle);
+        Platform::CloseHandle(program_handle);
+        if (result == EBPF_SUCCESS) {
+            result = EBPF_NO_MEMORY;
+        }
     }
 
     EBPF_RETURN_RESULT(result);
@@ -4046,6 +4106,12 @@ _Requires_lock_not_held_(_ebpf_state_mutex) static ebpf_result_t
         }
 
         program->fd = _create_file_descriptor_for_handle(program->handle);
+        if (program->fd == ebpf_fd_invalid) {
+            Platform::CloseHandle(program->handle);
+            program->handle = ebpf_handle_invalid;
+            result = EBPF_NO_MEMORY;
+            break;
+        }
 
         if (program->flags != 0) {
             result = ebpf_program_set_flags(program->fd, program->flags);
@@ -4138,6 +4204,12 @@ ebpf_object_load(_Inout_ struct bpf_object* object) NO_EXCEPT_TRY
 
 Done:
     if (result != EBPF_SUCCESS) {
+        for (auto map : object->maps) {
+            if (map->pinned && !map->reused && map->pin_path) {
+                ebpf_object_unpin_cleanup(map->pin_path);
+                map->pinned = false;
+            }
+        }
         ebpf_assert_success(ebpf_object_unload(object));
     }
     EBPF_RETURN_RESULT(result);

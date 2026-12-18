@@ -350,8 +350,7 @@ _test_libbpf_subprogram(ebpf_execution_type_t execution_type)
     program_info_provider_t sample_program_info;
     REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_SAMPLE) == EBPF_SUCCESS);
 
-    const char* file_name =
-        (execution_type == EBPF_EXECUTION_NATIVE ? "bpf2bpf_loop_um.dll" : "bpf2bpf_loop.o");
+    const char* file_name = (execution_type == EBPF_EXECUTION_NATIVE ? "bpf2bpf_loop_um.dll" : "bpf2bpf_loop.o");
     struct bpf_object* object = bpf_object__open(file_name);
     REQUIRE(object != nullptr);
 
@@ -4759,13 +4758,13 @@ TEST_CASE("sample_tail_call_max_exceed", "[libbpf]")
     program_info_provider_t sample_program_info;
     REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_SAMPLE) == EBPF_SUCCESS);
 
-        const char* file_name =
-    #if defined(CONFIG_BPF_JIT_DISABLED)
+    const char* file_name =
+#if defined(CONFIG_BPF_JIT_DISABLED)
         "tail_call_max_exceed_um.dll";
-    #else
+#else
         "tail_call_max_exceed.o";
-    #endif
-        struct bpf_object* object = bpf_object__open(file_name);
+#endif
+    struct bpf_object* object = bpf_object__open(file_name);
     REQUIRE(object != nullptr);
 
     // Load the BPF program.

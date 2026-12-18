@@ -339,7 +339,7 @@ bpf_program__unpin(struct bpf_program* prog, const char* path)
         return libbpf_err(-EINVAL);
     }
 
-    result = ebpf_object_unpin(path);
+    result = ebpf_object_unpin_by_fd(prog->fd, path);
     if (result) {
         return libbpf_result_err(result);
     }
@@ -398,7 +398,8 @@ bpf_object__pin_programs(struct bpf_object* obj, const char* path)
 
         char* pin_name = __bpf_program__pin_name(prog);
         if (!pin_name) {
-            return libbpf_err(-ENOMEM);
+            err = -ENOMEM;
+            goto err_unpin_programs;
         }
         len = snprintf(buf, PATH_MAX, "%s/%s", path, pin_name);
         ebpf_free(pin_name);
@@ -423,19 +424,19 @@ err_unpin_programs:
         char buf[PATH_MAX];
         int len;
 
-        char* pin_name = __bpf_program__pin_name(prog);
-        if (!pin_name) {
-            continue;
-        }
-        len = snprintf(buf, PATH_MAX, "%s/%s", path, pin_name);
-        ebpf_free(pin_name);
+        len = snprintf(buf, PATH_MAX, "%s/%s", path, prog->section_name);
         if (len < 0) {
             continue;
         } else if (len >= PATH_MAX) {
             continue;
         }
+        for (char* cursor = buf + strlen(path) + 1; *cursor; ++cursor) {
+            if (*cursor == '/') {
+                *cursor = '_';
+            }
+        }
 
-        bpf_program__unpin(prog, path);
+        ebpf_object_unpin_cleanup(buf);
     }
     return err;
 }

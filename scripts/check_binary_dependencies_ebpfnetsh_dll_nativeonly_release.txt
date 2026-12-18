@@ -13,3 +13,4 @@ IPHLPAPI.DLL
 KERNEL32.dll
 ntdll.dll
 PSAPI.DLL
+RPCRT4.dll
