@@ -46,7 +46,7 @@ static const ULONG _ebpfsvc_sid_subauthorities[] = {
 
 const char ebpf_core_version[] = EBPF_VERSION " " GIT_COMMIT_ID;
 
-PSECURITY_DESCRIPTOR ebpf_execution_context_privileged_security_descriptor = NULL;
+PSECURITY_DESCRIPTOR ebpf_execution_context_service_only_security_descriptor = NULL;
 
 //
 // Pre-Declarations
@@ -402,16 +402,18 @@ static _Function_class_(EVT_WDF_DRIVER_UNLOAD) _IRQL_requires_same_
 
     _ebpf_driver_unloading_flag = TRUE;
 
-    if (ebpf_execution_context_privileged_security_descriptor) {
-        ebpf_free(ebpf_execution_context_privileged_security_descriptor);
-        ebpf_execution_context_privileged_security_descriptor = NULL;
+    if (ebpf_execution_context_service_only_security_descriptor) {
+        ebpf_free(ebpf_execution_context_service_only_security_descriptor);
+        ebpf_execution_context_service_only_security_descriptor = NULL;
     }
 
     ebpf_core_terminate();
 }
 
+// Build a security descriptor that grants access only to the ebpfsvc service SID.
+// Used for operations that must be restricted to ebpfsvc (e.g., authorize_native_module).
 static _Check_return_ NTSTATUS
-_ebpf_driver_build_privileged_security_descriptor()
+_ebpf_driver_build_service_only_security_descriptor()
 {
     PACL dacl = NULL;
     PSID ebpfsvc_sid = NULL;
@@ -421,31 +423,19 @@ _ebpf_driver_build_privileged_security_descriptor()
     const ULONG subauthority_count = EBPF_COUNT_OF(_ebpfsvc_sid_subauthorities);
     ULONG security_descriptor_size = 0;
 
-    // Well-known SIDs for LocalService (LS), Administrators (BA), and SYSTEM (SY).
+    // Well-known SIDs for owner/group (required for UserMode SeAccessCheck).
     struct
-    { // Stack-allocated SID for LS.
-        SID sid;
-        ULONG sub_authority[1];
-    } local_service_sid_buf = {0};
-    struct
-    { // Stack-allocated SID for BA.
+    {
         SID sid;
         ULONG sub_authority[2];
     } admin_sid_buf = {0};
     struct
-    { // Stack-allocated SID for SY.
+    {
         SID sid;
         ULONG sub_authority[1];
     } system_sid_buf = {0};
-    PSID local_service_sid = (PSID)&local_service_sid_buf;
     PSID admin_sid = (PSID)&admin_sid_buf;
     PSID system_sid = (PSID)&system_sid_buf;
-
-    // Build S-1-5-19 (LOCAL SERVICE).
-    status = _ebpf_driver_initialize_local_service_sid(local_service_sid);
-    if (!NT_SUCCESS(status)) {
-        goto Exit;
-    }
 
     // Build S-1-5-32-544 (BUILTIN\Administrators).
     status = _ebpf_driver_initialize_builtin_admin_sid(admin_sid);
@@ -494,40 +484,9 @@ _ebpf_driver_build_privileged_security_descriptor()
     }
 #endif
 
-    // Allocate DACL with three ACEs: ebpfsvc, Administrators, SYSTEM.
-    const size_t privileged_ace_count = 3;
-    size_t acl_size = 0;
-    size_t total_sid_length = 0;
-    ebpf_result_t safe_result = EBPF_SUCCESS;
-    ULONG aclSize = 0;
-    safe_result =
-        ebpf_safe_size_t_add((size_t)RtlLengthSid(ebpfsvc_sid), (size_t)RtlLengthSid(admin_sid), &total_sid_length);
-    if (safe_result != EBPF_SUCCESS) {
-        status = STATUS_INTEGER_OVERFLOW;
-        goto Exit;
-    }
-    safe_result = ebpf_safe_size_t_add(total_sid_length, (size_t)RtlLengthSid(system_sid), &total_sid_length);
-    if (safe_result != EBPF_SUCCESS) {
-        status = STATUS_INTEGER_OVERFLOW;
-        goto Exit;
-    }
-    safe_result = ebpf_safe_size_t_add(sizeof(ACL), privileged_ace_count * sizeof(ACCESS_ALLOWED_ACE), &acl_size);
-    if (safe_result != EBPF_SUCCESS) {
-        status = STATUS_INTEGER_OVERFLOW;
-        goto Exit;
-    }
-    safe_result = ebpf_safe_size_t_add(acl_size, total_sid_length, &acl_size);
-    if (safe_result != EBPF_SUCCESS) {
-        status = STATUS_INTEGER_OVERFLOW;
-        goto Exit;
-    }
-    // ACCESS_ALLOWED_ACE already includes one ULONG for SidStart, so subtract one ULONG per ACE.
-    safe_result = ebpf_safe_size_t_subtract(acl_size, privileged_ace_count * sizeof(ULONG), &acl_size);
-    if (safe_result != EBPF_SUCCESS || acl_size > MAXULONG) {
-        status = STATUS_INTEGER_OVERFLOW;
-        goto Exit;
-    }
-    aclSize = (ULONG)acl_size;
+    // Allocate DACL with a single ACE: ebpfsvc only.
+    ULONG aclSize =
+        (ULONG)(sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) + RtlLengthSid(ebpfsvc_sid) - sizeof(ULONG));
     dacl = (PACL)ebpf_allocate_with_tag(aclSize, 'fpBE');
     if (dacl == NULL) {
         status = STATUS_INSUFFICIENT_RESOURCES;
@@ -542,18 +501,6 @@ _ebpf_driver_build_privileged_security_descriptor()
     }
 
     status = RtlAddAccessAllowedAce(dacl, ACL_REVISION, EBPF_EXECUTION_CONTEXT_PRIVILEGED_ACCESS, ebpfsvc_sid);
-    if (!NT_SUCCESS(status)) {
-        EBPF_LOG_NTSTATUS_API_FAILURE(EBPF_TRACELOG_KEYWORD_ERROR, RtlAddAccessAllowedAce, status);
-        goto Exit;
-    }
-
-    status = RtlAddAccessAllowedAce(dacl, ACL_REVISION, EBPF_EXECUTION_CONTEXT_PRIVILEGED_ACCESS, admin_sid);
-    if (!NT_SUCCESS(status)) {
-        EBPF_LOG_NTSTATUS_API_FAILURE(EBPF_TRACELOG_KEYWORD_ERROR, RtlAddAccessAllowedAce, status);
-        goto Exit;
-    }
-
-    status = RtlAddAccessAllowedAce(dacl, ACL_REVISION, EBPF_EXECUTION_CONTEXT_PRIVILEGED_ACCESS, system_sid);
     if (!NT_SUCCESS(status)) {
         EBPF_LOG_NTSTATUS_API_FAILURE(EBPF_TRACELOG_KEYWORD_ERROR, RtlAddAccessAllowedAce, status);
         goto Exit;
@@ -582,7 +529,6 @@ _ebpf_driver_build_privileged_security_descriptor()
 
     RtlZeroMemory(self_relative_security_descriptor, security_descriptor_size);
     memcpy(self_relative_security_descriptor, &security_descriptor, sizeof(security_descriptor));
-
     ((SECURITY_DESCRIPTOR*)self_relative_security_descriptor)->Revision = SECURITY_DESCRIPTOR_REVISION;
     ((SECURITY_DESCRIPTOR*)self_relative_security_descriptor)->Control = SE_DACL_PRESENT;
     ((SECURITY_DESCRIPTOR*)self_relative_security_descriptor)->Dacl =
@@ -614,25 +560,9 @@ _ebpf_driver_build_privileged_security_descriptor()
     }
 #endif
 
-    // Publish the self-relative security descriptor for privileged access checks.
-    ebpf_execution_context_privileged_security_descriptor = self_relative_security_descriptor;
+    // Publish the self-relative security descriptor for service-only access checks.
+    ebpf_execution_context_service_only_security_descriptor = self_relative_security_descriptor;
     self_relative_security_descriptor = NULL;
-
-    if (TraceLoggingProviderEnabled(ebpf_tracelog_provider, EBPF_TRACELOG_LEVEL_INFO, EBPF_TRACELOG_KEYWORD_CORE)) {
-        TraceLoggingWrite(
-            ebpf_tracelog_provider,
-            "EbpfPrivilegedSecurityDescriptor",
-            TraceLoggingLevel(WINEVENT_LEVEL_INFO),
-            TraceLoggingKeyword(EBPF_TRACELOG_KEYWORD_CORE),
-            TraceLoggingUInt32(security_descriptor_size, "SecurityDescriptorLength"),
-            TraceLoggingUInt32(dacl->AceCount, "AceCount"),
-            TraceLoggingSid(ebpfsvc_sid, "EbpfSvcSid"),
-            TraceLoggingSid(local_service_sid, "LocalServiceSid"),
-            TraceLoggingSid(admin_sid, "AdministratorsSid"),
-            TraceLoggingSid(system_sid, "SystemSid"),
-            TraceLoggingBinary(
-                ebpf_execution_context_privileged_security_descriptor, security_descriptor_size, "SecurityDescriptor"));
-    }
 
 Exit:
     if (ebpfsvc_sid) {
@@ -789,10 +719,10 @@ _ebpf_driver_initialize_objects(
 
     ebpf_core_initialized = TRUE;
 
-    status = _ebpf_driver_build_privileged_security_descriptor();
+    status = _ebpf_driver_build_service_only_security_descriptor();
     if (!NT_SUCCESS(status)) {
         EBPF_LOG_NTSTATUS_API_FAILURE(
-            EBPF_TRACELOG_KEYWORD_ERROR, _ebpf_driver_build_privileged_security_descriptor, status);
+            EBPF_TRACELOG_KEYWORD_ERROR, _ebpf_driver_build_service_only_security_descriptor, status);
         goto Exit;
     }
 
@@ -839,9 +769,9 @@ _ebpf_driver_io_device_control_cancel(WDFREQUEST request)
 }
 
 static bool
-_ebpf_driver_is_caller_privileged(ebpf_operation_id_t operation_id)
+_ebpf_driver_is_caller_service_only(ebpf_operation_id_t operation_id)
 {
-    // Check if the caller has the required privileges.
+    // Check if the caller is specifically the ebpfsvc service.
     SECURITY_SUBJECT_CONTEXT subject_context;
     const ACCESS_MASK desired_access = EBPF_EXECUTION_CONTEXT_PRIVILEGED_ACCESS;
     SeCaptureSubjectContext(&subject_context);
@@ -849,7 +779,7 @@ _ebpf_driver_is_caller_privileged(ebpf_operation_id_t operation_id)
     GENERIC_MAPPING generic_mapping = {0, 0, 0, 0};
     NTSTATUS status;
     BOOLEAN result = SeAccessCheck(
-        ebpf_execution_context_privileged_security_descriptor,
+        ebpf_execution_context_service_only_security_descriptor,
         &subject_context,
         FALSE,            // Subject context is not locked
         desired_access,   // Desired access
@@ -882,7 +812,7 @@ _ebpf_driver_io_device_control(
     const struct _ebpf_operation_header* user_request = NULL;
     struct _ebpf_operation_header* user_reply = NULL;
     bool async = false;
-    bool privileged = false;
+    bool service_only = false;
     bool wdf_request_ref_acquired = false;
 
     device = WdfIoQueueGetDevice(queue);
@@ -926,16 +856,19 @@ _ebpf_driver_io_device_control(
                 }
 
                 status = ebpf_result_to_ntstatus(ebpf_core_get_protocol_handler_properties(
-                    user_request->id, &minimum_request_size, &minimum_reply_size, &async, &privileged));
+                    user_request->id, &minimum_request_size, &minimum_reply_size, &async, &service_only));
                 if (status != STATUS_SUCCESS) {
                     EBPF_LOG_NTSTATUS_API_FAILURE(
                         EBPF_TRACELOG_KEYWORD_ERROR, ebpf_core_get_protocol_handler_properties, status);
                     goto Done;
                 }
 
-                if (privileged && !_ebpf_driver_is_caller_privileged(user_request->id)) {
+                // Service-only operations require the caller to be ebpfsvc.
+                if (service_only && !_ebpf_driver_is_caller_service_only(user_request->id)) {
                     EBPF_LOG_MESSAGE(
-                        EBPF_TRACELOG_LEVEL_ERROR, EBPF_TRACELOG_KEYWORD_ERROR, "Caller is not privileged");
+                        EBPF_TRACELOG_LEVEL_ERROR,
+                        EBPF_TRACELOG_KEYWORD_ERROR,
+                        "Caller is not ebpfsvc (service-only operation)");
                     status = STATUS_ACCESS_DENIED;
                     goto Done;
                 }
