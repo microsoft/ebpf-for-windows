@@ -3061,6 +3061,35 @@ _auto_pinned_maps_path_length_limit_test(ebpf_execution_type_t execution_type)
 
 DECLARE_ALL_TEST_CASES("auto_pinned_maps_path_length_limit", "[end_to_end]", _auto_pinned_maps_path_length_limit_test);
 
+// Like libbpf, an ELF file that contains maps but no programs can be opened and loaded, which creates the maps.
+static void
+_maps_only_object_test(ebpf_execution_type_t execution_type)
+{
+    _test_helper_end_to_end test_helper;
+    test_helper.initialize();
+
+    const char* file_name = (execution_type == EBPF_EXECUTION_NATIVE ? "empty_um.dll" : "empty.o");
+    bpf_object_ptr object(bpf_object__open(file_name));
+    REQUIRE(object != nullptr);
+    REQUIRE(bpf_object__next_program(object.get(), nullptr) == nullptr);
+    REQUIRE(ebpf_object_set_execution_type(object.get(), execution_type) == EBPF_SUCCESS);
+    REQUIRE(bpf_object__load(object.get()) == 0);
+
+    struct bpf_map* port_map = bpf_object__find_map_by_name(object.get(), "port_map");
+    REQUIRE(port_map != nullptr);
+    fd_t port_map_fd = bpf_map__fd(port_map);
+    REQUIRE(port_map_fd > 0);
+
+    uint32_t key = 0;
+    uint64_t value = 42;
+    REQUIRE(bpf_map_update_elem(port_map_fd, &key, &value, BPF_ANY) == 0);
+    value = 0;
+    REQUIRE(bpf_map_lookup_elem(port_map_fd, &key, &value) == 0);
+    REQUIRE(value == 42);
+}
+
+DECLARE_ALL_TEST_CASES("maps_only_object", "[end_to_end]", _maps_only_object_test);
+
 static void
 _map_reuse_invalid_test(ebpf_execution_type_t execution_type)
 {
