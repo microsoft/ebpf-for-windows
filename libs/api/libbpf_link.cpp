@@ -44,21 +44,20 @@ int
 bpf_link__pin(struct bpf_link* link, const char* path)
 {
     ebpf_result_t result;
+
     if (link->pin_path) {
         return libbpf_err(-EBUSY);
     }
 
-    char* pin_path = cxplat_duplicate_string(path);
-    if (!pin_path) {
+    link->pin_path = cxplat_duplicate_string(path);
+    if (!link->pin_path) {
         return libbpf_err(-ENOMEM);
     }
 
-    result = ebpf_object_pin(link->fd, pin_path);
+    result = ebpf_object_pin(link->fd, link->pin_path);
     if (result != EBPF_SUCCESS) {
-        ebpf_free(pin_path);
-    } else {
         ebpf_free(link->pin_path);
-        link->pin_path = pin_path;
+        link->pin_path = nullptr;
     }
 
     return libbpf_result_err(result);

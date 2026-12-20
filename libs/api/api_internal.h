@@ -15,9 +15,6 @@ struct bpf_object;
 ebpf_result_t
 ebpf_object_unpin_by_fd(fd_t fd, _In_z_ const char* path) noexcept;
 
-void
-ebpf_object_unpin_cleanup(_In_z_ const char* path) noexcept;
-
 typedef struct _ebpf_map_subscription ebpf_map_subscription_t;
 
 // Forward declaration for ring buffer callback function type.

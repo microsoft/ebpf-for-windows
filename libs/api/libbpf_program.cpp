@@ -398,8 +398,7 @@ bpf_object__pin_programs(struct bpf_object* obj, const char* path)
 
         char* pin_name = __bpf_program__pin_name(prog);
         if (!pin_name) {
-            err = -ENOMEM;
-            goto err_unpin_programs;
+            return libbpf_err(-ENOMEM);
         }
         len = snprintf(buf, PATH_MAX, "%s/%s", path, pin_name);
         ebpf_free(pin_name);
@@ -424,19 +423,19 @@ err_unpin_programs:
         char buf[PATH_MAX];
         int len;
 
-        len = snprintf(buf, PATH_MAX, "%s/%s", path, prog->section_name);
+        char* pin_name = __bpf_program__pin_name(prog);
+        if (!pin_name) {
+            continue;
+        }
+        len = snprintf(buf, PATH_MAX, "%s/%s", path, pin_name);
+        ebpf_free(pin_name);
         if (len < 0) {
             continue;
         } else if (len >= PATH_MAX) {
             continue;
         }
-        for (char* cursor = buf + strlen(path) + 1; *cursor; ++cursor) {
-            if (*cursor == '/') {
-                *cursor = '_';
-            }
-        }
 
-        ebpf_object_unpin_cleanup(buf);
+        bpf_program__unpin(prog, path);
     }
     return err;
 }

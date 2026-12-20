@@ -1735,15 +1735,6 @@ ebpf_object_unpin_by_fd(fd_t fd, _In_z_ const char* path) noexcept
     return _ebpf_object_unpin(handle, path);
 }
 
-void
-ebpf_object_unpin_cleanup(_In_z_ const char* path) noexcept
-{
-    ebpf_result_t result = ebpf_object_unpin(path);
-    if (result != EBPF_SUCCESS && result != EBPF_OBJECT_NOT_FOUND && result != EBPF_KEY_NOT_FOUND) {
-        EBPF_LOG_MESSAGE_UINT64(EBPF_TRACELOG_LEVEL_ERROR, EBPF_TRACELOG_KEYWORD_API, "Pin rollback failed", result);
-    }
-}
-
 _Must_inspect_result_ ebpf_result_t
 ebpf_map_pin(_In_ struct bpf_map* map, _In_opt_z_ const char* path) NO_EXCEPT_TRY
 {
@@ -2893,7 +2884,7 @@ Exit:
             // Another load may have reused automatic pins after the kernel published them.
             if (map->pinned && map->map_definition.pinning != LIBBPF_PIN_BY_NAME) {
                 // Initialization can fail before this map has a user-mode fd.
-                ebpf_object_unpin_cleanup(map->pin_path);
+                ebpf_assert_success(ebpf_object_unpin(map->pin_path));
             }
         }
         clean_up_ebpf_programs(object.programs);
@@ -3922,8 +3913,7 @@ _Requires_lock_not_held_(_ebpf_state_mutex) static ebpf_result_t
         // Unpin all the maps which have been auto-pinned above.
         for (auto& map : object->maps) {
             if (map->pin_path && map->pinned && !map->reused) {
-                ebpf_object_unpin_cleanup(map->pin_path);
-                map->pinned = false;
+                ebpf_assert_success(ebpf_map_unpin(map, nullptr));
             }
         }
         clean_up_ebpf_maps(object->maps);
@@ -4204,12 +4194,6 @@ ebpf_object_load(_Inout_ struct bpf_object* object) NO_EXCEPT_TRY
 
 Done:
     if (result != EBPF_SUCCESS) {
-        for (auto map : object->maps) {
-            if (map->pinned && !map->reused && map->pin_path) {
-                ebpf_object_unpin_cleanup(map->pin_path);
-                map->pinned = false;
-            }
-        }
         ebpf_assert_success(ebpf_object_unload(object));
     }
     EBPF_RETURN_RESULT(result);

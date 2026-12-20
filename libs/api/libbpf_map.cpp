@@ -152,8 +152,7 @@ bpf_object__pin_maps(struct bpf_object* obj, const char* path)
 
 err_unpin_maps:
     while ((map = bpf_object__prev_map(obj, map)) != NULL) {
-        ebpf_object_unpin_cleanup(map->pin_path);
-        map->pinned = false;
+        bpf_map__unpin(map, NULL);
     }
     return libbpf_err(err);
 }

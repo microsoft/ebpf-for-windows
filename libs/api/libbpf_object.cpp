@@ -29,14 +29,7 @@ bpf_object__pin(struct bpf_object* obj, const char* path)
 
     err = bpf_object__pin_programs(obj, path);
     if (err) {
-        struct bpf_map* map;
-        bpf_object__for_each_map(map, obj)
-        {
-            if (path && map->pin_path) {
-                ebpf_object_unpin_cleanup(map->pin_path);
-                map->pinned = false;
-            }
-        }
+        bpf_object__unpin_maps(obj, path);
         return libbpf_err(err);
     }
 
