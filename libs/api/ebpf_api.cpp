@@ -1740,7 +1740,6 @@ ebpf_map_pin(_In_ struct bpf_map* map, _In_opt_z_ const char* path) NO_EXCEPT_TR
 {
     EBPF_LOG_ENTRY();
     ebpf_assert(map);
-    ebpf_result_t result;
     if (map->pin_path == nullptr && path == nullptr) {
         EBPF_RETURN_RESULT(EBPF_INVALID_ARGUMENT);
     }
@@ -1756,16 +1755,15 @@ ebpf_map_pin(_In_ struct bpf_map* map, _In_opt_z_ const char* path) NO_EXCEPT_TR
         if (map->pin_path != nullptr && strcmp(path, map->pin_path) != 0) {
             EBPF_RETURN_RESULT(EBPF_INVALID_ARGUMENT);
         }
+        ebpf_free(map->pin_path);
+        map->pin_path = cxplat_duplicate_string(path);
         if (map->pin_path == nullptr) {
-            map->pin_path = cxplat_duplicate_string(path);
-            if (map->pin_path == nullptr) {
-                EBPF_RETURN_RESULT(EBPF_NO_MEMORY);
-            }
+            EBPF_RETURN_RESULT(EBPF_NO_MEMORY);
         }
     }
     assert(map->map_handle != ebpf_handle_invalid);
     assert(map->map_fd > 0);
-    result = ebpf_object_pin(map->map_fd, map->pin_path);
+    ebpf_result_t result = ebpf_object_pin(map->map_fd, map->pin_path);
     if (result == EBPF_SUCCESS) {
         map->pinned = true;
     }
@@ -2625,10 +2623,6 @@ _initialize_ebpf_maps_native(
     ebpf_result_t result = EBPF_SUCCESS;
     ebpf_map_t* map = nullptr;
 
-    if (count_of_maps != maps.size()) {
-        return EBPF_INVALID_ARGUMENT;
-    }
-
     for (int i = 0; i < count_of_maps; i++) {
         if (map_handles[i] == ebpf_handle_invalid) {
             result = EBPF_INVALID_ARGUMENT;
@@ -2785,14 +2779,14 @@ _initialize_ebpf_programs_native(
             result = EBPF_NO_MEMORY;
             goto Exit;
         }
-        program->handle = program_handles[i];
-        program_handles[i] = ebpf_handle_invalid;
         if (program->flags != 0) {
             result = ebpf_program_set_flags(program->fd, program->flags);
             if (result != EBPF_SUCCESS) {
                 goto Exit;
             }
         }
+        program->handle = program_handles[i];
+        program_handles[i] = ebpf_handle_invalid;
         program->program_type = info.type_uuid;
         program->attach_type = info.attach_type_uuid;
 
@@ -2800,6 +2794,9 @@ _initialize_ebpf_programs_native(
     }
 
 Exit:
+    if (result != EBPF_SUCCESS) {
+        clean_up_ebpf_programs(programs);
+    }
     EBPF_RETURN_RESULT(result);
 }
 CATCH_NO_MEMORY_EBPF_RESULT
@@ -3822,7 +3819,7 @@ _ebpf_object_reuse_map(_Inout_ ebpf_map_t* map) NO_EXCEPT_TRY
     fd_t map_fd = ebpf_fd_invalid;
     result = ebpf_object_get(map->pin_path, &map_fd);
     if (result != EBPF_SUCCESS) {
-        EBPF_RETURN_RESULT((result == EBPF_OBJECT_NOT_FOUND || result == EBPF_KEY_NOT_FOUND) ? EBPF_SUCCESS : result);
+        EBPF_RETURN_RESULT(EBPF_SUCCESS);
     }
 
     // Recursively validate that the map definition matches with the existing
@@ -3880,12 +3877,6 @@ _Requires_lock_not_held_(_ebpf_state_mutex) static ebpf_result_t
             break;
         }
         map->map_fd = _create_file_descriptor_for_handle(map->map_handle);
-        if (map->map_fd == ebpf_fd_invalid) {
-            Platform::CloseHandle(map->map_handle);
-            map->map_handle = ebpf_handle_invalid;
-            result = EBPF_NO_MEMORY;
-            break;
-        }
 
         // If pin_path is set and the map is not yet pinned, pin it now.
         if (map->pin_path && !map->pinned) {
@@ -4059,10 +4050,7 @@ ebpf_program_load_bytes(
 
     *program_fd = (result == EBPF_SUCCESS) ? _create_file_descriptor_for_handle(program_handle) : ebpf_fd_invalid;
     if (*program_fd == ebpf_fd_invalid) {
-        Platform::CloseHandle(program_handle);
-        if (result == EBPF_SUCCESS) {
-            result = EBPF_NO_MEMORY;
-        }
+        CloseHandle(program_handle);
     }
 
     EBPF_RETURN_RESULT(result);
@@ -4096,12 +4084,6 @@ _Requires_lock_not_held_(_ebpf_state_mutex) static ebpf_result_t
         }
 
         program->fd = _create_file_descriptor_for_handle(program->handle);
-        if (program->fd == ebpf_fd_invalid) {
-            Platform::CloseHandle(program->handle);
-            program->handle = ebpf_handle_invalid;
-            result = EBPF_NO_MEMORY;
-            break;
-        }
 
         if (program->flags != 0) {
             result = ebpf_program_set_flags(program->fd, program->flags);

@@ -723,7 +723,7 @@ _ebpf_core_protocol_load_native_programs(
         goto Done;
     }
 
-    if (required_reply_length > UINT16_MAX || reply_length < required_reply_length) {
+    if (reply_length < required_reply_length) {
         result = EBPF_INVALID_ARGUMENT;
         goto Done;
     }
