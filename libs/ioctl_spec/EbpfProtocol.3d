@@ -58,7 +58,6 @@
 #define OP_UNLINK_PROGRAM                    14
 #define OP_MAP_WRITE_DATA                    30
 #define OP_LOAD_NATIVE_MODULE                31
-#define OP_LOAD_NATIVE_PROGRAMS              32
 #define OP_PROGRAM_TEST_RUN                  33
 #define OP_MAP_UPDATE_ELEMENT_BATCH          34
 #define OP_MAP_DELETE_ELEMENT_BATCH           35
@@ -458,13 +457,6 @@ where (MessageLength == HEADER_SIZE)
     UINT8 Rest[:byte-size (UINT32)(MessageLength - HEADER_SIZE)];
 } GET_NAMESPACE_BODY;
 
-typedef struct _LOAD_NATIVE_PROGRAMS_BODY (UINT16 MessageLength)
-where (MessageLength >= 24)
-{
-    UINT8 Guid[16];
-    UINT8 PinRootPath[:byte-size (UINT32)(MessageLength - 24)];
-} LOAD_NATIVE_PROGRAMS_BODY;
-
 
 // ============================================================================
 // Operation body dispatcher
@@ -501,8 +493,6 @@ casetype _OPERATION_BODY (UINT32 Id, UINT16 MessageLength)
             MAP_WRITE_DATA_BODY(MessageLength)                  MapWriteData;
         case OP_LOAD_NATIVE_MODULE:
             LOAD_NATIVE_MODULE_BODY(MessageLength)              LoadNativeModule;
-        case OP_LOAD_NATIVE_PROGRAMS:
-            LOAD_NATIVE_PROGRAMS_BODY(MessageLength)             LoadNativePrograms;
         case OP_PROGRAM_TEST_RUN:
             PROGRAM_TEST_RUN_BODY(MessageLength)                ProgramTestRun;
         case OP_MAP_UPDATE_ELEMENT_BATCH:
