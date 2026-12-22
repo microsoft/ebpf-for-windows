@@ -50,7 +50,6 @@ enum : uint32_t
 #include "windows_platform_common.hpp"
 
 #include <algorithm>
-#include <array>
 #include <codecvt>
 #include <cstdint>
 #include <fcntl.h>
