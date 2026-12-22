@@ -3533,7 +3533,7 @@ Done:
         result, context->program, context->options, context->completion_context, context->async_context);
     ebpf_program_dereference_providers((ebpf_program_t*)context->program);
     cxplat_free_preemptible_work_item(work_item);
-    ebpf_epoch_free(work_item_context);
+    ebpf_free(work_item_context);
 }
 
 static void
@@ -3589,7 +3589,7 @@ ebpf_program_execute_test_run(
         goto Exit;
     }
 
-    test_run_context = (ebpf_program_test_run_context_t*)ebpf_epoch_allocate_with_tag(
+    test_run_context = (ebpf_program_test_run_context_t*)ebpf_allocate_with_tag(
         sizeof(ebpf_program_test_run_context_t), EBPF_POOL_TAG_PROGRAM);
     if (test_run_context == NULL) {
         return_value = EBPF_NO_MEMORY;
@@ -3629,7 +3629,7 @@ ebpf_program_execute_test_run(
     return_value = EBPF_PENDING;
 
 Exit:
-    ebpf_epoch_free(test_run_context);
+    ebpf_free(test_run_context);
 
     if (provider_data_referenced) {
         ebpf_program_dereference_providers((ebpf_program_t*)program);

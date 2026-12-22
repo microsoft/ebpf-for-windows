@@ -15,9 +15,6 @@
 #include "ebpf_program.h"
 #include "ebpf_ring_buffer.h"
 #include "ebpf_tracelog.h"
-#if defined(EBPF_RUNTIME_TEST_INSTRUMENTATION)
-#include "ebpf_object_test.h"
-#endif
 
 #define IS_NESTED_ARRAY_MAP(x) ((x) == BPF_MAP_TYPE_ARRAY_OF_MAPS || (x) == BPF_MAP_TYPE_PROG_ARRAY)
 #define IS_NESTED_MAP(x) \
@@ -2532,7 +2529,7 @@ _map_async_query(
 
     // Allocate and initialize the async query context and queue it up.
     ebpf_core_map_async_query_context_t* context =
-        ebpf_epoch_allocate_with_tag(sizeof(ebpf_core_map_async_query_context_t), EBPF_POOL_TAG_ASYNC);
+        ebpf_allocate_with_tag(sizeof(ebpf_core_map_async_query_context_t), EBPF_POOL_TAG_ASYNC);
     if (!context) {
         result = EBPF_NO_MEMORY;
         goto Exit;
@@ -2597,7 +2594,7 @@ _map_async_query_complete(_In_ const ebpf_core_map_t* map, _Inout_ ebpf_core_map
         ebpf_operation_map_async_query_reply_t* reply =
             EBPF_FROM_FIELD(ebpf_operation_map_async_query_reply_t, async_query_result, async_query_result);
         ebpf_async_complete_with_epoch(context->async_context, sizeof(*reply), EBPF_SUCCESS);
-        ebpf_epoch_free(context);
+        ebpf_free(context);
         context = NULL;
     }
     EBPF_LOG_EXIT();
@@ -2637,7 +2634,7 @@ _map_async_query_cancel(
     ebpf_list_remove_entry(&found_context->entry);
     ebpf_lock_unlock(&async_contexts->lock, state);
     ebpf_async_complete_with_epoch(found_context->async_context, 0, EBPF_CANCELED);
-    ebpf_epoch_free(found_context);
+    ebpf_free(found_context);
 }
 
 static void
@@ -2693,9 +2690,6 @@ _query_perf_event_array_map(
 static void
 _ebpf_ring_buffer_map_cancel_async_query(_In_ _Frees_ptr_ ebpf_core_map_async_query_context_t* context)
 {
-#if defined(EBPF_RUNTIME_TEST_INSTRUMENTATION)
-    (void)ebpf_object_test_invoke(EBPF_OBJECT_TEST_BEFORE_ASYNC_CANCEL, NULL);
-#endif
     EBPF_LOG_ENTRY();
     ebpf_core_ring_buffer_map_t* ring_buffer_map = EBPF_FROM_FIELD(ebpf_core_ring_buffer_map_t, core_map, context->map);
     _map_async_query_cancel(&ring_buffer_map->async, context);
@@ -2727,16 +2721,13 @@ _ebpf_ring_buffer_map_signal_async_query_complete(
 static void
 _ebpf_perf_event_array_map_cancel_async_query(_In_ _Frees_ptr_ ebpf_core_map_async_query_context_t* context)
 {
-#if defined(EBPF_RUNTIME_TEST_INSTRUMENTATION)
-    (void)ebpf_object_test_invoke(EBPF_OBJECT_TEST_BEFORE_ASYNC_CANCEL, NULL);
-#endif
     EBPF_LOG_ENTRY();
     uint32_t cpu_id = (uint32_t)context->index;
     ebpf_core_perf_event_array_map_t* perf_event_array_map =
         EBPF_FROM_FIELD(ebpf_core_perf_event_array_map_t, core_map, context->map);
     if (cpu_id >= perf_event_array_map->ring_count) {
         EBPF_LOG_MESSAGE_UINT64(EBPF_TRACELOG_LEVEL_ERROR, EBPF_TRACELOG_KEYWORD_MAP, "Invalid CPU ID", cpu_id);
-        ebpf_epoch_free(context);
+        ebpf_free(context);
     } else {
         ebpf_core_perf_ring_t* ring = &perf_event_array_map->rings[cpu_id];
         _map_async_query_cancel(&ring->async, context);
@@ -2991,7 +2982,7 @@ _delete_ring_buffer_map(_In_ _Post_invalid_ ebpf_core_map_t* map)
             EBPF_FROM_FIELD(ebpf_core_map_async_query_context_t, entry, temp_list.Flink);
         ebpf_async_complete(context->async_context, 0, EBPF_CANCELED);
         ebpf_list_remove_entry(&context->entry);
-        ebpf_epoch_free(context);
+        ebpf_free(context);
     }
     ebpf_epoch_exit(&epoch_state);
     ebpf_epoch_free(ring_buffer_map);
@@ -3281,7 +3272,7 @@ _delete_perf_event_array_map(_In_ _Post_invalid_ ebpf_core_map_t* map)
                 EBPF_FROM_FIELD(ebpf_core_map_async_query_context_t, entry, temp_list.Flink);
             ebpf_async_complete(context->async_context, 0, EBPF_CANCELED);
             ebpf_list_remove_entry(&context->entry);
-            ebpf_epoch_free(context);
+            ebpf_free(context);
         }
         ebpf_epoch_exit(&epoch_state);
         ebpf_ring_buffer_destroy(ring->ring);

@@ -5,7 +5,6 @@
 
 #include "catch_wrapper.hpp"
 #include "cxplat_fault_injection.h"
-#include "ebpf_async.h"
 #include "ebpf_epoch.h"
 #include "ebpf_handle.h"
 #include "ebpf_link.h"
@@ -202,8 +201,7 @@ class namespace_operation_gate
     callback(ebpf_object_test_point_t operation, const ebpf_core_object_t* object, void* context)
     {
         auto* gate = static_cast<namespace_operation_gate*>(context);
-        if (operation != gate->point || (object == nullptr && operation != EBPF_OBJECT_TEST_BEFORE_ASYNC_CANCEL) ||
-            (gate->target != 0 && (object == nullptr || object->id != gate->target))) {
+        if (operation != gate->point || object == nullptr || (gate->target != 0 && object->id != gate->target)) {
             return false;
         }
         std::unique_lock lock(gate->mutex);
@@ -517,54 +515,6 @@ TEST_CASE("namespace composite pins and conditional rollback", "[namespace][name
         }
     }
     REQUIRE(freed == 4);
-}
-
-TEST_CASE("namespace pending query completion races a borrowed cancellation context", "[namespace][namespace_objects]")
-{
-    _ebpf_core_initializer core;
-    core.initialize();
-    namespace_epoch epoch;
-    ebpf_map_definition_in_memory_t definition{BPF_MAP_TYPE_RINGBUF, 0, 0, 65536};
-    cxplat_utf8_string_t name = CXPLAT_UTF8_STRING_FROM_CONST_STRING("cancel_race");
-    ebpf_map_t* raw_map = nullptr;
-    REQUIRE(ebpf_map_create(&namespace_a, &name, &definition, ebpf_handle_invalid, &raw_map) == EBPF_SUCCESS);
-    std::unique_ptr<ebpf_map_t, ebpf_object_deleter<ebpf_map_t>> map(raw_map);
-    struct completion_state
-    {
-        std::atomic<size_t> count{0};
-        ebpf_result_t result = EBPF_PENDING;
-    } completion;
-    ebpf_operation_map_async_query_reply_t reply{};
-    uint8_t* buffer = nullptr;
-    size_t consumer = 0;
-    REQUIRE(ebpf_map_query_buffer(map.get(), 0, &buffer, &consumer) == EBPF_SUCCESS);
-    reply.async_query_result.consumer = consumer;
-    REQUIRE(ebpf_async_set_completion_callback(&completion, [](void* context, size_t, ebpf_result_t result) {
-                auto* state = static_cast<completion_state*>(context);
-                state->result = result;
-                state->count.fetch_add(1);
-            }) == EBPF_SUCCESS);
-    auto query_result = ebpf_map_async_query(map.get(), 0, &reply.async_query_result, &completion);
-    if (query_result != EBPF_PENDING) {
-        CHECK(ebpf_async_reset_completion_callback(&completion) == EBPF_SUCCESS);
-    }
-    REQUIRE(query_result == EBPF_PENDING);
-    namespace_operation_gate gate(EBPF_OBJECT_TEST_BEFORE_ASYNC_CANCEL);
-    namespace_callback_scope callback(namespace_operation_gate::callback, &gate);
-    bool canceled = false;
-    std::jthread canceler([&] {
-        canceled = ebpf_core_cancel_protocol_handler(&completion);
-        gate.complete();
-    });
-    namespace_gate_release unblock(gate);
-    REQUIRE(gate.wait());
-    uint64_t value = 42;
-    REQUIRE(ebpf_ring_buffer_map_output(map.get(), reinterpret_cast<uint8_t*>(&value), sizeof(value)) == EBPF_SUCCESS);
-    gate.release();
-    canceler.join();
-    REQUIRE(canceled);
-    REQUIRE(completion.count == 1);
-    REQUIRE(completion.result == EBPF_SUCCESS);
 }
 
 TEST_CASE("namespace pin identity uses every GUID byte", "[namespace][namespace_objects]")

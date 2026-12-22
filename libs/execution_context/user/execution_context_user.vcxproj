@@ -9,10 +9,7 @@
     <ClCompile Include="..\ebpf_core_jit.c" />
     <ClCompile Include="..\ebpf_general_helpers.c" />
     <ClCompile Include="..\ebpf_link.c" />
-    <ClCompile Include="..\ebpf_maps.c">
-      <PreprocessorDefinitions>EBPF_RUNTIME_TEST_INSTRUMENTATION;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>$(SolutionDir)libs\runtime\user;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
-    </ClCompile>
+    <ClCompile Include="..\ebpf_maps.c" />
     <ClCompile Include="..\ebpf_native.c">
       <PreprocessorDefinitions>EBPF_RUNTIME_TEST_INSTRUMENTATION;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>

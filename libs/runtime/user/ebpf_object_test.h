@@ -16,14 +16,13 @@ typedef enum _ebpf_object_test_point
     EBPF_OBJECT_TEST_PIN_ENTRY_ALLOCATION,
     EBPF_OBJECT_TEST_PIN_SNAPSHOT_ALLOCATION,
     EBPF_OBJECT_TEST_PIN_SNAPSHOT_PATH_ALLOCATION,
-    EBPF_OBJECT_TEST_BEFORE_ASYNC_CANCEL,
 } ebpf_object_test_point_t;
 
 typedef bool (*ebpf_object_test_callback_t)(
     ebpf_object_test_point_t point, _In_opt_ const ebpf_core_object_t* object, _Inout_opt_ void* context);
 
 // Install and remove callbacks only while no instrumented operations are running.
-// Returning true injects allocation failure; publication/reference/cancellation callbacks must return false.
+// Returning true injects allocation failure; publication/reference callbacks must return false.
 void
 ebpf_object_test_set_callback(_In_opt_ ebpf_object_test_callback_t callback, _Inout_opt_ void* context);
 
