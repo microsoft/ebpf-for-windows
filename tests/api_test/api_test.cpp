@@ -4045,14 +4045,32 @@ _compute_sha256_of_file(_In_z_ const wchar_t* file_path)
 
     DWORD hash_length = 0;
     DWORD result_size = 0;
-    BCryptGetProperty(
+    status = BCryptGetProperty(
         alg, BCRYPT_HASH_LENGTH, reinterpret_cast<PUCHAR>(&hash_length), sizeof(hash_length), &result_size, 0);
+    if (!BCRYPT_SUCCESS(status)) {
+        BCryptCloseAlgorithmProvider(alg, 0);
+        throw std::runtime_error("BCryptGetProperty failed");
+    }
 
     std::vector<uint8_t> hash(hash_length);
     BCRYPT_HASH_HANDLE hash_handle = nullptr;
-    BCryptCreateHash(alg, &hash_handle, nullptr, 0, nullptr, 0, 0);
-    BCryptHashData(hash_handle, file_data.data(), file_size, 0);
-    BCryptFinishHash(hash_handle, hash.data(), hash_length, 0);
+    status = BCryptCreateHash(alg, &hash_handle, nullptr, 0, nullptr, 0, 0);
+    if (!BCRYPT_SUCCESS(status)) {
+        BCryptCloseAlgorithmProvider(alg, 0);
+        throw std::runtime_error("BCryptCreateHash failed");
+    }
+    status = BCryptHashData(hash_handle, file_data.data(), file_size, 0);
+    if (!BCRYPT_SUCCESS(status)) {
+        BCryptDestroyHash(hash_handle);
+        BCryptCloseAlgorithmProvider(alg, 0);
+        throw std::runtime_error("BCryptHashData failed");
+    }
+    status = BCryptFinishHash(hash_handle, hash.data(), hash_length, 0);
+    if (!BCRYPT_SUCCESS(status)) {
+        BCryptDestroyHash(hash_handle);
+        BCryptCloseAlgorithmProvider(alg, 0);
+        throw std::runtime_error("BCryptFinishHash failed");
+    }
     BCryptDestroyHash(hash_handle);
     BCryptCloseAlgorithmProvider(alg, 0);
 
