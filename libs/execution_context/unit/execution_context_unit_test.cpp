@@ -121,11 +121,6 @@ _test_crud_operations(ebpf_map_type_t map_type)
         ebpf_assert((false, "Unsupported map type"));
         return;
     }
-    std::optional<scoped_cpu_affinity> lru_affinity;
-    if (map_type == BPF_MAP_TYPE_LRU_HASH) {
-        // Equal approximate timestamps make eviction order partition-local after CPU migration.
-        lru_affinity.emplace(0);
-    }
     std::optional<emulate_dpc_t> dpc;
     if (run_at_dpc) {
         dpc = {emulate_dpc_t(1)};
