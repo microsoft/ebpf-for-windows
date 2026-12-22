@@ -2515,6 +2515,54 @@ _link_tests(ebpf_execution_type_t execution_type)
 
 DECLARE_ALL_TEST_CASES("link_tests", "[end_to_end]", _link_tests);
 
+static void
+_link_set_legacy_mode_idempotent(ebpf_execution_type_t execution_type)
+{
+    _test_helper_end_to_end test_helper;
+    test_helper.initialize();
+    single_instance_hook_t hook(EBPF_PROGRAM_TYPE_SAMPLE, EBPF_ATTACH_TYPE_SAMPLE);
+    REQUIRE(hook.initialize() == EBPF_SUCCESS);
+    program_info_provider_t sample_program_info;
+    REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_SAMPLE) == EBPF_SUCCESS);
+
+    const char* file_name =
+        (execution_type == EBPF_EXECUTION_NATIVE ? "test_sample_ebpf_um.dll" : "test_sample_ebpf.o");
+
+    struct bpf_object* object = bpf_object__open(file_name);
+    REQUIRE(object != nullptr);
+    bpf_object_ptr object_ptr(object);
+    REQUIRE(ebpf_object_set_execution_type(object, execution_type) == EBPF_SUCCESS);
+    REQUIRE(bpf_object__load(object) == 0);
+
+    struct bpf_program* program = bpf_object__find_program_by_name(object, "test_program_entry");
+    REQUIRE(program != nullptr);
+    fd_t program_fd = bpf_program__fd(program);
+    REQUIRE(program_fd > 0);
+
+    // Attach and get a link back (non-legacy mode). Use bpf_link_ptr for RAII cleanup on assertion failure.
+    bpf_link_ptr link;
+    REQUIRE(hook.attach_link(program_fd, nullptr, 0, &link) == EBPF_SUCCESS);
+    REQUIRE(link != nullptr);
+
+    // Mark the link as legacy mode twice via IOCTL. The second call must be idempotent.
+    for (int i = 0; i < 2; i++) {
+        ebpf_operation_link_set_legacy_mode_request_t request{
+            sizeof(request), ebpf_operation_id_t::EBPF_OPERATION_LINK_SET_LEGACY_MODE, link->handle};
+        REQUIRE(invoke_ioctl(request) == ERROR_SUCCESS);
+    }
+
+    // Detach and destroy the link. If the second call leaked a reference, this would leave a
+    // dangling kernel object whose refcount never reaches zero.
+    hook.detach_and_close_link(&link);
+
+    // Verify the link object has been fully cleaned up.
+    uint32_t next_link_id;
+    REQUIRE(bpf_link_get_next_id(0, &next_link_id) < 0);
+    REQUIRE(errno == ENOENT);
+}
+
+DECLARE_ALL_TEST_CASES("link_set_legacy_mode_idempotent", "[end_to_end]", _link_set_legacy_mode_idempotent);
+
 // Native counterpart of enumerate_and_query_programs-jit (end_to_end_jit.cpp), which loads the same file twice to
 // distinguish the JIT and interpreted execution types. Native modules cannot be loaded twice, and there is only one
 // native execution type, so this loads two different native modules and verifies that enumeration and query report
