@@ -28,7 +28,6 @@ typedef struct _async_ioctl_completion_context
 
 // Handle used for synchronous calls to the driver.
 static thread_local ebpf_handle_t _sync_device_handle = ebpf_handle_invalid;
-static thread_local bool _namespace_transition;
 // Handle used for asynchronous calls to the driver.
 static ebpf_handle_t _async_device_handle = ebpf_handle_invalid;
 static std::mutex _mutex;
@@ -59,18 +58,12 @@ initialize_sync_device_handle()
     if (_sync_device_handle != ebpf_handle_invalid) {
         return EBPF_ALREADY_INITIALIZED;
     }
-    if (_namespace_transition) {
-        SetLastError(ERROR_INVALID_STATE);
-        return EBPF_INVALID_STATE;
-    }
-    _namespace_transition = true;
     // Open the device handle without the FILE_FLAG_OVERLAPPED flag for synchronous calls.
     _sync_device_handle =
         Platform::CreateFile(EBPF_DEVICE_WIN32_NAME, GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, 0);
     if (_sync_device_handle == ebpf_handle_invalid && GetLastError() == ERROR_SUCCESS) {
         SetLastError(ERROR_INVALID_HANDLE);
     }
-    _namespace_transition = false;
     return _sync_device_handle == ebpf_handle_invalid ? win32_error_code_to_ebpf_result(GetLastError()) : EBPF_SUCCESS;
 }
 
@@ -89,15 +82,10 @@ void
 clean_up_sync_device_handle()
 {
     // The control file is the only selection authority; close it only for terminal cleanup.
-    if (_namespace_transition) {
-        return;
-    }
     if (_sync_device_handle != ebpf_handle_invalid) {
         ebpf_handle_t handle = _sync_device_handle;
         _sync_device_handle = ebpf_handle_invalid;
-        _namespace_transition = true;
         Platform::CloseHandle(handle);
-        _namespace_transition = false;
     }
 }
 
@@ -132,18 +120,12 @@ set_thread_namespace(_In_ const GUID* namespace_id) noexcept
     if (namespace_id == nullptr) {
         return EBPF_INVALID_ARGUMENT;
     }
-    if (_namespace_transition) {
-        return EBPF_INVALID_STATE;
-    }
     const GUID requested_namespace = *namespace_id;
     ebpf_handle_t handle = get_sync_device_handle();
     if (handle == ebpf_handle_invalid) {
         return win32_error_code_to_ebpf_result(GetLastError());
     }
-    _namespace_transition = true;
-    ebpf_result_t result = win32_error_code_to_ebpf_result(_set_file_namespace(handle, requested_namespace));
-    _namespace_transition = false;
-    return result;
+    return win32_error_code_to_ebpf_result(_set_file_namespace(handle, requested_namespace));
 }
 
 ebpf_result_t

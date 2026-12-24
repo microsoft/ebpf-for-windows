@@ -48,7 +48,6 @@ extern "C"
      * when later work assumes the default namespace, or explicitly select each task's
      * intended namespace. A failed SET preserves the previous selection.
      * @retval EBPF_INVALID_ARGUMENT namespace_guid is NULL.
-     * @retval EBPF_INVALID_STATE Namespace selection is already being updated.
      */
     _Must_inspect_result_ ebpf_result_t
     ebpf_set_thread_namespace(_In_ const GUID* namespace_guid) EBPF_NO_EXCEPT;
