@@ -60,6 +60,14 @@ static EVT_WDFDEVICE_WDM_IRP_PREPROCESS _ebpf_driver_query_volume_information;
 static EVT_WDF_REQUEST_CANCEL _ebpf_driver_io_device_control_cancel;
 DRIVER_INITIALIZE DriverEntry;
 
+static VOID
+_ebpf_driver_io_device_control(
+    _In_ WDFQUEUE queue,
+    _In_ WDFREQUEST request,
+    size_t output_buffer_length,
+    size_t input_buffer_length,
+    unsigned long io_control_code);
+
 typedef struct _ebpf_file_context
 {
     GUID namespace_id;
@@ -885,9 +893,8 @@ _ebpf_driver_io_device_control(
     size_t input_buffer_length,
     unsigned long io_control_code)
 {
-    UNREFERENCED_PARAMETER(queue);
     NTSTATUS status = STATUS_SUCCESS;
-    WDFDEVICE device = WdfIoQueueGetDevice(queue);
+    WDFDEVICE device;
     void* input_buffer = NULL;
     void* output_buffer = NULL;
     size_t actual_input_length = 0;
@@ -897,14 +904,13 @@ _ebpf_driver_io_device_control(
     bool async = false;
     bool privileged = false;
     bool wdf_request_ref_acquired = false;
-    void* async_context = NULL;
     ebpf_request_context_t scope = {0};
     WDFFILEOBJECT file = NULL;
 #if !defined(USERSIM_DLLMAIN)
     file = WdfRequestGetFileObject(request);
 #endif
 
-    UNREFERENCED_PARAMETER(device);
+    device = WdfIoQueueGetDevice(queue);
 
     switch (io_control_code) {
     case IOCTL_EBPF_CTL_METHOD_BUFFERED:
@@ -934,6 +940,7 @@ _ebpf_driver_io_device_control(
             if (input_buffer != NULL) {
                 size_t minimum_request_size = 0;
                 size_t minimum_reply_size = 0;
+                void* async_context = NULL;
 
                 user_request = input_buffer;
                 if (actual_input_length < sizeof(struct _ebpf_operation_header)) {

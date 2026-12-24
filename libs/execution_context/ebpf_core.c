@@ -2315,8 +2315,8 @@ _ebpf_core_protocol_map_async_query(
     ebpf_map_t* map = NULL;
     uint32_t index = 0;
 
-    ebpf_result_t result;
-    result = EBPF_OBJECT_REFERENCE_BY_HANDLE(request->map_handle, EBPF_OBJECT_MAP, (ebpf_core_object_t**)&map);
+    ebpf_result_t result =
+        EBPF_OBJECT_REFERENCE_BY_HANDLE(request->map_handle, EBPF_OBJECT_MAP, (ebpf_core_object_t**)&map);
     EBPF_BAIL_ON_OBJECT_REF_ERROR(EBPF_TRACELOG_KEYWORD_BASE, result, request->map_handle, Exit);
 
     index = request->index;

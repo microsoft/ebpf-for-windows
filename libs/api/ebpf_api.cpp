@@ -1676,7 +1676,9 @@ ebpf_object_pin(fd_t fd, _In_z_ const char* path) NO_EXCEPT_TRY
     request->handle = handle;
     request->action = EBPF_PINNING_ACTION_PIN;
     std::copy(canonical_path, canonical_path + path_length, request->path);
-    EBPF_RETURN_RESULT(win32_error_code_to_ebpf_result(invoke_ioctl(request_buffer)));
+    result = win32_error_code_to_ebpf_result(invoke_ioctl(request_buffer));
+
+    EBPF_RETURN_RESULT(result);
 }
 CATCH_NO_MEMORY_EBPF_RESULT
 
@@ -1806,7 +1808,6 @@ ebpf_map_unpin(_In_ struct bpf_map* map, _In_opt_z_ const char* path) NO_EXCEPT_
 {
     EBPF_LOG_ENTRY();
     ebpf_assert(map);
-    ebpf_result_t result;
     if (map->pin_path != nullptr) {
         // If pin path is already set, the pin path provided now should be same
         // as the one previously set.
@@ -1820,7 +1821,7 @@ ebpf_map_unpin(_In_ struct bpf_map* map, _In_opt_z_ const char* path) NO_EXCEPT_
     assert(map->map_handle != ebpf_handle_invalid);
     assert(map->map_fd > 0);
 
-    result = ebpf_object_unpin_by_fd(map->map_fd, path);
+    ebpf_result_t result = ebpf_object_unpin_by_fd(map->map_fd, path);
     if (result == EBPF_SUCCESS) {
         map->pinned = false;
     }
