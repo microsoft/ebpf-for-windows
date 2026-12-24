@@ -52,6 +52,9 @@
     <ClCompile Include="btf_verifier_test.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="device_handle_test.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="export_program_info_test.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>

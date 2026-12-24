@@ -74,6 +74,12 @@ void
 ebpf_service_cleanup() noexcept;
 
 /**
+ * @brief Release verification state and the synchronous device handle owned by the current RPC request thread.
+ */
+void
+ebpf_service_thread_local_cleanup() noexcept;
+
+/**
  * @brief This macro defines the required subject for eBPF verification.
  * The subject must match the one used for signing eBPF programs.
  */

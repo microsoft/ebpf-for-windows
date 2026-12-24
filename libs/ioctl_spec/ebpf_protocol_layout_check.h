@@ -8,9 +8,15 @@
 #include <stddef.h>
 
 static_assert(sizeof(ebpf_operation_header_t) == 8, "ebpf_operation_header_t must remain 8 bytes");
+static_assert(EBPF_OPERATION_SET_NAMESPACE == 46, "Namespace operations must preserve existing operation IDs");
+static_assert(EBPF_OPERATION_GET_NAMESPACE == 47, "GET_NAMESPACE operation ID mismatch");
+static_assert(sizeof(ebpf_operation_set_namespace_request_t) == 24, "SET_NAMESPACE request layout mismatch");
+static_assert(sizeof(ebpf_operation_get_namespace_request_t) == 8, "GET_NAMESPACE request layout mismatch");
+static_assert(sizeof(ebpf_operation_get_namespace_reply_t) == 24, "GET_NAMESPACE reply layout mismatch");
 static_assert(sizeof(ebpf_operation_id_t) == sizeof(uint32_t), "ebpf_operation_id_t must remain 4 bytes");
 static_assert(sizeof(ebpf_code_type_t) == sizeof(uint32_t), "ebpf_code_type_t must remain 4 bytes");
 static_assert(sizeof(ebpf_map_option_t) == sizeof(uint32_t), "ebpf_map_option_t must remain 4 bytes");
+static_assert(sizeof(ebpf_pinning_action_t) == sizeof(uint32_t), "ebpf_pinning_action_t must remain 4 bytes");
 static_assert(sizeof(ebpf_object_type_t) == sizeof(uint32_t), "ebpf_object_type_t must remain 4 bytes");
 
 #if !defined(CONFIG_BPF_JIT_DISABLED) || !defined(CONFIG_BPF_INTERPRETER_DISABLED)
@@ -41,7 +47,7 @@ static_assert(
     offsetof(ebpf_operation_map_get_next_key_request_t, previous_key) == 16,
     "ebpf_operation_map_get_next_key_request_t.previous_key offset mismatch");
 static_assert(
-    offsetof(ebpf_operation_update_pinning_request_t, path) == 16,
+    offsetof(ebpf_operation_update_pinning_request_t, path) == 20,
     "ebpf_operation_update_pinning_request_t.path offset mismatch");
 static_assert(
     offsetof(ebpf_operation_get_pinned_object_request_t, path) == 8,
