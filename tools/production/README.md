@@ -8,7 +8,7 @@ the rest of the solution.
 ## Usage
 
 ```cmd
-msbuild ebpf-for-windows.sln /t:tools\production /p:Configuration=NativeOnlyRelease /p:Platform=x64
+msbuild ebpf-for-windows.slnx /t:tools\production /p:Configuration=NativeOnlyRelease /p:Platform=x64
 ```
 
 Building this target compiles the referenced projects plus their transitive dependencies only.
