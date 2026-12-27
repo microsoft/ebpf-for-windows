@@ -137,7 +137,7 @@
       <!-- VS 2026 (MSBuild 18) emits C4875 for the deprecated [[gsl::suppress]] spelling used by
            dependencies. Suppress it here until the upstream sources are updated. -->
       <AdditionalOptions Condition="'$(VisualStudioVersion)' &gt;= '18.0'">/ZH:SHA_256 /we4062 /wd4875 %(AdditionalOptions)</AdditionalOptions>
-      <AdditionalIncludeDirectories>$(SolutionDir)external\ebpf-verifier\build\packages\boost\lib\native\include;$(SolutionDir)external\ebpf-verifier;$(SolutionDir)external\ebpf-verifier\src;$(SolutionDir)external\ebpf-verifier\external\bpf_conformance\lib\include;$(OutDir)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(SolutionDir)external\ebpf-verifier\build\packages\boost\lib\native\include;$(SolutionDir)external\ebpf-verifier;$(SolutionDir)external\ebpf-verifier\src;$(SolutionDir)external\ebpf-verifier\external\bpf_conformance\lib\include;$(OutDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <CETCompat Condition="'$(Platform)'=='x64'">true</CETCompat>
@@ -180,7 +180,7 @@
   <!-- Add the resource to applications, dlls, and drivers except if the resource file doesn't exist-->
   <ItemGroup Condition="('$(ConfigurationType)'=='Application' Or '$(ConfigurationType)'=='DynamicLibrary' Or '$(ConfigurationType)'=='Driver') And Exists('$(SolutionDir)resource\ebpf_resource.rc')">
     <ResourceCompile  Include="$(SolutionDir)resource\ebpf_resource.rc">
-      <AdditionalIncludeDirectories>$(SolutionDir)include;$(OutDir)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(SolutionDir)include;$(OutDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ResourceCompile>
   </ItemGroup>
   <ItemDefinitionGroup Condition="'$(Platform)'=='x64'">
