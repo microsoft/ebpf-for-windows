@@ -2856,7 +2856,7 @@ typedef struct _ebpf_protocol_handler
 #if !defined(CONFIG_BPF_INTERPRETER_DISABLED)
             uint64_t used_by_interpret : 1;
 #endif
-            uint64_t privileged : 1; // If set, the operation can only be called by the eBPF Service.
+            uint64_t service_only : 1;  // If set, the operation can only be called by ebpfsvc.
         } bits;
     } flags;
 
@@ -2975,9 +2975,9 @@ ALIAS_TYPES(get_handle_by_id, get_program_handle_by_id)
 static ebpf_protocol_handler_t _ebpf_protocol_handlers[] = {
 #if !defined(CONFIG_BPF_JIT_DISABLED)
     DECLARE_NON_STATIC_PROTOCOL_HANDLER_VARIABLE_REQUEST_VARIABLE_REPLY(
-        resolve_helper, helper_id, address, PROTOCOL_JIT_MODE | PROTOCOL_PRIVILEGED_OPERATION),
+        resolve_helper, helper_id, address, PROTOCOL_JIT_MODE | PROTOCOL_SERVICE_ONLY_OPERATION),
     DECLARE_NON_STATIC_PROTOCOL_HANDLER_VARIABLE_REQUEST_VARIABLE_REPLY(
-        resolve_map, map_handle, address, PROTOCOL_JIT_MODE | PROTOCOL_PRIVILEGED_OPERATION),
+        resolve_map, map_handle, address, PROTOCOL_JIT_MODE | PROTOCOL_SERVICE_ONLY_OPERATION),
 #else
     DECLARE_PROTOCOL_HANDLER_INVALID(EBPF_PROTOCOL_VARIABLE_REQUEST_VARIABLE_REPLY),
     DECLARE_PROTOCOL_HANDLER_INVALID(EBPF_PROTOCOL_VARIABLE_REQUEST_VARIABLE_REPLY),
@@ -2991,7 +2991,7 @@ static ebpf_protocol_handler_t _ebpf_protocol_handlers[] = {
     DECLARE_PROTOCOL_HANDLER_VARIABLE_REQUEST_FIXED_REPLY(create_map, data, PROTOCOL_ALL_MODES),
 #if !defined(CONFIG_BPF_JIT_DISABLED) || !defined(CONFIG_BPF_INTERPRETER_DISABLED)
     DECLARE_NON_STATIC_PROTOCOL_HANDLER_VARIABLE_REQUEST_NO_REPLY(
-        load_code, code, PROTOCOL_JIT_OR_INTERPRET_MODE | PROTOCOL_PRIVILEGED_OPERATION),
+        load_code, code, PROTOCOL_JIT_OR_INTERPRET_MODE | PROTOCOL_SERVICE_ONLY_OPERATION),
 #else
     DECLARE_PROTOCOL_HANDLER_INVALID(EBPF_PROTOCOL_VARIABLE_REQUEST_NO_REPLY),
 #endif
@@ -3009,7 +3009,7 @@ static ebpf_protocol_handler_t _ebpf_protocol_handlers[] = {
     DECLARE_PROTOCOL_HANDLER_FIXED_REQUEST_NO_REPLY(close_handle, PROTOCOL_ALL_MODES),
 #if !defined(CONFIG_BPF_JIT_DISABLED)
     DECLARE_NON_STATIC_PROTOCOL_HANDLER_FIXED_REQUEST_FIXED_REPLY(
-        get_ec_function, PROTOCOL_JIT_MODE | PROTOCOL_PRIVILEGED_OPERATION),
+        get_ec_function, PROTOCOL_JIT_MODE | PROTOCOL_SERVICE_ONLY_OPERATION),
 #else
     DECLARE_PROTOCOL_HANDLER_INVALID(EBPF_PROTOCOL_FIXED_REQUEST_FIXED_REPLY),
 #endif
@@ -3040,9 +3040,9 @@ static ebpf_protocol_handler_t _ebpf_protocol_handlers[] = {
     DECLARE_PROTOCOL_HANDLER_VARIABLE_REQUEST_VARIABLE_REPLY(
         get_next_pinned_object_path, start_path, next_path, PROTOCOL_ALL_MODES),
     DECLARE_PROTOCOL_HANDLER_FIXED_REQUEST_NO_REPLY(
-        authorize_native_module, PROTOCOL_NATIVE_MODE | PROTOCOL_PRIVILEGED_OPERATION),
+        authorize_native_module, PROTOCOL_NATIVE_MODE | PROTOCOL_SERVICE_ONLY_OPERATION),
     DECLARE_PROTOCOL_HANDLER_FIXED_REQUEST_FIXED_REPLY(
-        get_code_integrity_state, PROTOCOL_ALL_MODES | PROTOCOL_PRIVILEGED_OPERATION),
+        get_code_integrity_state, PROTOCOL_ALL_MODES | PROTOCOL_SERVICE_ONLY_OPERATION),
     DECLARE_PROTOCOL_HANDLER_FIXED_REQUEST_NO_REPLY(map_set_wait_handle, PROTOCOL_ALL_MODES),
     DECLARE_PROTOCOL_HANDLER_FIXED_REQUEST_FIXED_REPLY(ring_buffer_map_map_buffer, PROTOCOL_ALL_MODES),
     DECLARE_PROTOCOL_HANDLER_FIXED_REQUEST_NO_REPLY(ring_buffer_map_unmap_buffer, PROTOCOL_ALL_MODES),
@@ -3056,7 +3056,7 @@ ebpf_core_get_protocol_handler_properties(
     _Out_ size_t* minimum_request_size,
     _Out_ size_t* minimum_reply_size,
     _Out_ bool* async,
-    _Out_ bool* privileged)
+    _Out_ bool* service_only)
 {
     // Native is always permitted.
     bool native_permitted = true;
@@ -3078,7 +3078,7 @@ ebpf_core_get_protocol_handler_properties(
         return EBPF_OPERATION_NOT_SUPPORTED;
     }
 
-    *privileged = _ebpf_protocol_handlers[operation_id].flags.bits.privileged != 0;
+    *service_only = _ebpf_protocol_handlers[operation_id].flags.bits.service_only != 0;
 
     // Only permit this operation if one of the modes it is used for is permitted.
     if (

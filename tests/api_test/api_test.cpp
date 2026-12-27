@@ -4018,6 +4018,195 @@ TEST_CASE("custom_maps_program_load-jit", "[custom_maps]") { _test_custom_maps_p
 #endif
 TEST_CASE("custom_maps_program_load-native", "[custom_maps]") { _test_custom_maps_program_load(EBPF_EXECUTION_NATIVE); }
 
+
+// Helper: compute SHA-256 hash of a file.
+static std::vector<uint8_t>
+_compute_sha256_of_file(_In_z_ const wchar_t* file_path)
+{
+    HANDLE file_handle = CreateFileW(file_path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file_handle == INVALID_HANDLE_VALUE) {
+        throw std::runtime_error("Failed to open file for hashing");
+    }
+
+    DWORD file_size = GetFileSize(file_handle, nullptr);
+    std::vector<uint8_t> file_data(file_size);
+    DWORD bytes_read = 0;
+    BOOL ok = ReadFile(file_handle, file_data.data(), file_size, &bytes_read, nullptr);
+    CloseHandle(file_handle);
+    if (!ok || bytes_read != file_size) {
+        throw std::runtime_error("Failed to read file for hashing");
+    }
+
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    NTSTATUS status = BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0);
+    if (!BCRYPT_SUCCESS(status)) {
+        throw std::runtime_error("BCryptOpenAlgorithmProvider failed");
+    }
+
+    DWORD hash_length = 0;
+    DWORD result_size = 0;
+    status = BCryptGetProperty(
+        alg, BCRYPT_HASH_LENGTH, reinterpret_cast<PUCHAR>(&hash_length), sizeof(hash_length), &result_size, 0);
+    if (!BCRYPT_SUCCESS(status)) {
+        BCryptCloseAlgorithmProvider(alg, 0);
+        throw std::runtime_error("BCryptGetProperty failed");
+    }
+
+    std::vector<uint8_t> hash(hash_length);
+    BCRYPT_HASH_HANDLE hash_handle = nullptr;
+    status = BCryptCreateHash(alg, &hash_handle, nullptr, 0, nullptr, 0, 0);
+    if (!BCRYPT_SUCCESS(status)) {
+        BCryptCloseAlgorithmProvider(alg, 0);
+        throw std::runtime_error("BCryptCreateHash failed");
+    }
+    status = BCryptHashData(hash_handle, file_data.data(), file_size, 0);
+    if (!BCRYPT_SUCCESS(status)) {
+        BCryptDestroyHash(hash_handle);
+        BCryptCloseAlgorithmProvider(alg, 0);
+        throw std::runtime_error("BCryptHashData failed");
+    }
+    status = BCryptFinishHash(hash_handle, hash.data(), hash_length, 0);
+    if (!BCRYPT_SUCCESS(status)) {
+        BCryptDestroyHash(hash_handle);
+        BCryptCloseAlgorithmProvider(alg, 0);
+        throw std::runtime_error("BCryptFinishHash failed");
+    }
+    BCryptDestroyHash(hash_handle);
+    BCryptCloseAlgorithmProvider(alg, 0);
+
+    return hash;
+}
+
+// Helper: create a kernel driver service for a .sys file.
+static SC_HANDLE
+_create_driver_service(_In_z_ const wchar_t* service_name, _In_z_ const wchar_t* sys_file_path)
+{
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
+    if (!scm) {
+        return nullptr;
+    }
+
+    wchar_t full_path[MAX_PATH] = {};
+    GetFullPathNameW(sys_file_path, MAX_PATH, full_path, nullptr);
+
+    SC_HANDLE svc = CreateServiceW(
+        scm,
+        service_name,
+        service_name,
+        SERVICE_ALL_ACCESS,
+        SERVICE_KERNEL_DRIVER,
+        SERVICE_DEMAND_START,
+        SERVICE_ERROR_NORMAL,
+        full_path,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr);
+    CloseServiceHandle(scm);
+    return svc;
+}
+
+// Helper: delete a kernel driver service.
+static void
+_delete_driver_service(SC_HANDLE svc)
+{
+    if (svc) {
+        SERVICE_STATUS status{};
+        ControlService(svc, SERVICE_CONTROL_STOP, &status);
+        DeleteService(svc);
+        CloseServiceHandle(svc);
+    }
+}
+
+// Helper: write a GUID to the service's Parameters\NpiModuleId registry value.
+static bool
+_write_npi_module_id(_In_z_ const wchar_t* service_name, _In_ const GUID* module_id)
+{
+    std::wstring key_path = L"System\\CurrentControlSet\\Services\\";
+    key_path += service_name;
+    key_path += L"\\Parameters";
+
+    HKEY hkey = nullptr;
+    LONG err = RegCreateKeyExW(HKEY_LOCAL_MACHINE, key_path.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hkey, nullptr);
+    if (err != ERROR_SUCCESS) {
+        return false;
+    }
+
+    err = RegSetValueExW(hkey, L"NpiModuleId", 0, REG_BINARY, reinterpret_cast<const BYTE*>(module_id), sizeof(GUID));
+    RegCloseKey(hkey);
+    return err == ERROR_SUCCESS;
+}
+
+// An admin process bypasses ebpfapi.dll, directly invokes IOCTLs to authorize
+// and load a native module without ebpfsvc's proof-of-verification checks.
+TEST_CASE("direct_ioctl_authorize_native_module_bypass", "[security][ioctl]")
+{
+    // Use a known sample BPF program driver.
+    const wchar_t* sample_sys = L"test_sample_ebpf.sys";
+
+    // Verify the sample .sys file exists.
+    DWORD attrs = GetFileAttributesW(sample_sys);
+    REQUIRE(attrs != INVALID_FILE_ATTRIBUTES);
+
+    // Step 1: Compute SHA-256 hash of the .sys file.
+    std::vector<uint8_t> sha256_hash = _compute_sha256_of_file(sample_sys);
+    REQUIRE(sha256_hash.size() == 32);
+
+    // Step 2: Generate a random module GUID.
+    GUID module_id{};
+    REQUIRE(UuidCreate(&module_id) == RPC_S_OK);
+
+    // Step 3: Generate a random service name and create the driver service.
+    GUID service_name_guid{};
+    REQUIRE(UuidCreate(&service_name_guid) == RPC_S_OK);
+    RPC_WSTR service_name_rpc = nullptr;
+    REQUIRE(UuidToStringW(&service_name_guid, &service_name_rpc) == RPC_S_OK);
+    std::wstring service_name(reinterpret_cast<const wchar_t*>(service_name_rpc));
+    RpcStringFreeW(&service_name_rpc);
+
+    SC_HANDLE svc = _create_driver_service(service_name.c_str(), sample_sys);
+    REQUIRE(svc != nullptr);
+
+    // Write the NPI module ID to the service's registry parameters.
+    REQUIRE(_write_npi_module_id(service_name.c_str(), &module_id));
+
+    // Open the ebpfcore device directly.
+    unique_handle device(
+        CreateFileW(EBPF_DEVICE_WIN32_NAME, GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr));
+    REQUIRE(device);
+
+    // Step 4: Directly authorize the native module via IOCTL (bypassing ebpfsvc verification).
+    ebpf_operation_authorize_native_module_request_t auth_request{};
+    auth_request.header.id = EBPF_OPERATION_AUTHORIZE_NATIVE_MODULE;
+    auth_request.header.length = sizeof(auth_request);
+    auth_request.module_id = module_id;
+    memcpy(auth_request.module_hash, sha256_hash.data(), 32);
+
+    DWORD bytes_returned = 0;
+    BOOL result = DeviceIoControl(
+        device.get(),
+        IOCTL_EBPF_CTL_METHOD_BUFFERED,
+        &auth_request,
+        sizeof(auth_request),
+        nullptr,
+        0,
+        &bytes_returned,
+        nullptr);
+    if (!result) {
+        DWORD err = GetLastError();
+        printf("AUTHORIZE_NATIVE_MODULE correctly denied: error=%lu (expected ACCESS_DENIED=5)\n", err);
+    }
+    // This operation is restricted to ebpfsvc, so it is expected to fail for other callers.
+    REQUIRE_FALSE(result);
+    REQUIRE(GetLastError() == ERROR_ACCESS_DENIED);
+
+    // Since authorization was denied, there's no point attempting to load the native module.
+    // Non-ebpfsvc callers cannot authorize native modules.
+
+    // Clean up the driver service.
+    _delete_driver_service(svc);
+}
 int
 main(int argc, char* argv[])
 {
