@@ -208,6 +208,11 @@ handle_ebpf_add_program(
     }
 
     struct bpf_program* program = bpf_object__next_program(object, nullptr);
+    if (program == nullptr) {
+        std::cerr << "error: file does not contain any programs" << std::endl;
+        bpf_object__close(object);
+        return ERROR_SUPPRESS_OUTPUT;
+    }
     if (prog_type != BPF_PROG_TYPE_UNSPEC) {
         bpf_program__set_type(program, prog_type);
     }

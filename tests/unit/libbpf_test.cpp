@@ -77,6 +77,24 @@ test_libbpf_load_program(ebpf_execution_type_t execution_type)
 DECLARE_JIT_TEST_CASES("libbpf load program", "[libbpf][deprecated]", test_libbpf_load_program);
 
 void
+test_libbpf_load_program_no_programs(ebpf_execution_type_t execution_type)
+{
+    _test_helper_libbpf test_helper;
+    test_helper.initialize();
+    struct bpf_object* object;
+    int program_fd;
+    const char* file_name = execution_type == EBPF_EXECUTION_NATIVE ? "empty_um.dll" : "empty.o";
+#pragma warning(suppress : 4996) // deprecated
+    int result = bpf_prog_load_deprecated(file_name, BPF_PROG_TYPE_SAMPLE, &object, &program_fd);
+    REQUIRE(result == -ENOENT);
+    REQUIRE(errno == ENOENT);
+    REQUIRE(object == nullptr);
+}
+
+DECLARE_ALL_TEST_CASES(
+    "libbpf load program with no programs", "[libbpf][deprecated]", test_libbpf_load_program_no_programs);
+
+void
 test_libbpf_prog_test_run(ebpf_execution_type_t execution_type)
 {
     _test_helper_libbpf test_helper;

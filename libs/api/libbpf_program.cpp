@@ -134,6 +134,12 @@ bpf_prog_load_deprecated(const char* file_name, enum bpf_prog_type type, struct 
         return libbpf_result_err(result);
     }
 
+    // Like libbpf, fail if the object file contains no programs, such as when it only contains maps.
+    if (bpf_object__next_program(new_object, nullptr) == nullptr) {
+        ebpf_object_close(new_object);
+        return libbpf_err(-ENOENT);
+    }
+
     result = ebpf_object_load(new_object);
     if (result != EBPF_SUCCESS) {
         ebpf_object_close(new_object);
