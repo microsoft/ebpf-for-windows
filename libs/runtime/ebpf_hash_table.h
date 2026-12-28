@@ -28,6 +28,7 @@ extern "C"
         EBPF_HASH_TABLE_NOTIFICATION_TYPE_FREE = 0x2,     //< A key + value have been freed.
         EBPF_HASH_TABLE_NOTIFICATION_TYPE_PRE_FREE = 0x4, //< A key + value are about to be freed.
         EBPF_HASH_TABLE_NOTIFICATION_TYPE_USE = 0x8,      //< A key + value have been used.
+        EBPF_HASH_TABLE_NOTIFICATION_TYPE_UPDATE = 0x10,  //< An existing key's value has been updated.
     } _Enum_is_bitflag_ ebpf_hash_table_notification_type_t;
 
     typedef ebpf_result_t (*ebpf_hash_table_notification_function)(
@@ -109,6 +110,23 @@ extern "C"
      */
     _Must_inspect_result_ ebpf_result_t
     ebpf_hash_table_find(_In_ const ebpf_hash_table_t* hash_table, _In_ const uint8_t* key, _Outptr_ uint8_t** value);
+
+    /**
+     * @brief Find an element in the hash table and also return its persistent supplemental value pointer.
+     *
+     * @param[in] hash_table Hash-table to search.
+     * @param[in] key Key to find in hash table.
+     * @param[out] value Pointer to value if found.
+     * @param[out] supplemental_value Optional pointer to persistent supplemental metadata (NULL if none).
+     * @retval EBPF_SUCCESS The operation was successful.
+     * @retval EBPF_KEY_NOT_FOUND Key not found in hash table.
+     */
+    _Must_inspect_result_ ebpf_result_t
+    ebpf_hash_table_find_with_supplemental(
+        _In_ const ebpf_hash_table_t* hash_table,
+        _In_ const uint8_t* key,
+        _Outptr_ uint8_t** value,
+        _Outptr_opt_result_maybenull_ uint8_t** supplemental_value);
 
     /**
      * @brief Insert or update an entry in the hash table.

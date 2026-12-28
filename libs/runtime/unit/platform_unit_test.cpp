@@ -597,6 +597,155 @@ TEST_CASE("hash_table_test", "[platform]")
     REQUIRE(ebpf_hash_table_key_count(table.get()) == 0);
 }
 
+TEST_CASE("hash_table_atomic_update_and_persistent_supplemental", "[platform]")
+{
+    _test_helper test_helper;
+    test_helper.initialize();
+
+    struct notification_counters
+    {
+        uint32_t allocate_count = 0;
+        uint32_t update_count = 0;
+        uint32_t free_count = 0;
+        uint8_t* last_supplemental = nullptr;
+    } counters;
+
+    auto callback = [](_Inout_ void* context,
+                       _Inout_opt_ void* instance_context,
+                       _In_ ebpf_hash_table_notification_type_t type,
+                       _In_ const uint8_t* key,
+                       _Inout_ uint8_t* value) -> ebpf_result_t {
+        UNREFERENCED_PARAMETER(instance_context);
+        UNREFERENCED_PARAMETER(key);
+        auto* c = reinterpret_cast<notification_counters*>(context);
+        switch (type) {
+        case EBPF_HASH_TABLE_NOTIFICATION_TYPE_ALLOCATE:
+            c->allocate_count++;
+            c->last_supplemental = value;
+            *reinterpret_cast<uint64_t*>(value) = 0xCAFEBABE12345678ULL;
+            break;
+        case EBPF_HASH_TABLE_NOTIFICATION_TYPE_UPDATE:
+            c->update_count++;
+            c->last_supplemental = value;
+            break;
+        case EBPF_HASH_TABLE_NOTIFICATION_TYPE_FREE:
+            c->free_count++;
+            c->last_supplemental = value;
+            break;
+        default:
+            break;
+        }
+        return EBPF_SUCCESS;
+    };
+
+    // Use unaligned key_size (13) and bucket_count == 1 to force multi-entry buckets and
+    // verify pointer alignment of entry->data across entries.
+    const ebpf_hash_table_creation_options_t options = {
+        .key_size = 13,
+        .value_size = 37,
+        .minimum_bucket_count = 1,
+        .supplemental_value_size = sizeof(uint64_t),
+        .notification_context = &counters,
+        .notification_callback = callback,
+        .notification_flags = static_cast<ebpf_hash_table_notification_type_t>(
+            EBPF_HASH_TABLE_NOTIFICATION_TYPE_ALLOCATE | EBPF_HASH_TABLE_NOTIFICATION_TYPE_UPDATE |
+            EBPF_HASH_TABLE_NOTIFICATION_TYPE_FREE),
+    };
+
+    ebpf_hash_table_t* raw_table = nullptr;
+    REQUIRE(ebpf_hash_table_create(&raw_table, &options) == EBPF_SUCCESS);
+    ebpf_hash_table_ptr table(raw_table);
+
+    std::vector<uint8_t> key_1(13, 0x11);
+    std::vector<uint8_t> key_2(13, 0x22);
+    std::vector<uint8_t> val_1(37, 0xA1);
+    std::vector<uint8_t> val_2(37, 0xB2);
+    std::vector<uint8_t> val_3(37, 0xC3);
+
+    {
+        ebpf_epoch_scope_t epoch_scope;
+
+        // Insert key_1 and key_2 into the same bucket.
+        REQUIRE(
+            ebpf_hash_table_update(
+                table.get(), nullptr, key_1.data(), val_1.data(), EBPF_HASH_TABLE_OPERATION_INSERT) == EBPF_SUCCESS);
+        REQUIRE(counters.allocate_count == 1);
+        REQUIRE(counters.update_count == 0);
+        REQUIRE(counters.free_count == 0);
+
+        uint8_t* ptr_before = nullptr;
+        uint8_t* supp_1 = nullptr;
+        REQUIRE(
+            ebpf_hash_table_find_with_supplemental(table.get(), key_1.data(), &ptr_before, &supp_1) == EBPF_SUCCESS);
+        REQUIRE(supp_1 != nullptr);
+        REQUIRE(*reinterpret_cast<uint64_t*>(supp_1) == 0xCAFEBABE12345678ULL);
+        REQUIRE(memcmp(ptr_before, val_1.data(), val_1.size()) == 0);
+
+        REQUIRE(
+            ebpf_hash_table_update(
+                table.get(), nullptr, key_2.data(), val_1.data(), EBPF_HASH_TABLE_OPERATION_INSERT) == EBPF_SUCCESS);
+        REQUIRE(counters.allocate_count == 2);
+
+        // Update key_1 twice: supplemental must persist (no ALLOCATE/FREE), UPDATE fires,
+        // and the previously looked-up pointer must stay immutable for the epoch (RCU).
+        REQUIRE(
+            ebpf_hash_table_update(table.get(), nullptr, key_1.data(), val_2.data(), EBPF_HASH_TABLE_OPERATION_ANY) ==
+            EBPF_SUCCESS);
+        REQUIRE(counters.allocate_count == 2);
+        REQUIRE(counters.update_count == 1);
+        REQUIRE(counters.free_count == 0);
+        REQUIRE(counters.last_supplemental == supp_1);
+
+        uint8_t* ptr_after_1 = nullptr;
+        uint8_t* supp_after_1 = nullptr;
+        REQUIRE(
+            ebpf_hash_table_find_with_supplemental(table.get(), key_1.data(), &ptr_after_1, &supp_after_1) ==
+            EBPF_SUCCESS);
+        REQUIRE(supp_after_1 == supp_1);
+        REQUIRE(ptr_after_1 != ptr_before);
+        REQUIRE(memcmp(ptr_before, val_1.data(), val_1.size()) == 0);
+        REQUIRE(memcmp(ptr_after_1, val_2.data(), val_2.size()) == 0);
+
+        REQUIRE(
+            ebpf_hash_table_update(
+                table.get(), nullptr, key_1.data(), val_3.data(), EBPF_HASH_TABLE_OPERATION_REPLACE) == EBPF_SUCCESS);
+        REQUIRE(counters.allocate_count == 2);
+        REQUIRE(counters.update_count == 2);
+        REQUIRE(counters.free_count == 0);
+
+        uint8_t* ptr_after_2 = nullptr;
+        uint8_t* supp_after_2 = nullptr;
+        REQUIRE(
+            ebpf_hash_table_find_with_supplemental(table.get(), key_1.data(), &ptr_after_2, &supp_after_2) ==
+            EBPF_SUCCESS);
+        REQUIRE(supp_after_2 == supp_1);
+        REQUIRE(memcmp(ptr_after_1, val_2.data(), val_2.size()) == 0);
+        REQUIRE(memcmp(ptr_after_2, val_3.data(), val_3.size()) == 0);
+
+        // Delete key_2 from the 2-entry bucket and verify key_1's supplemental & updated data survive.
+        REQUIRE(ebpf_hash_table_delete(table.get(), nullptr, key_2.data()) == EBPF_SUCCESS);
+        REQUIRE(counters.free_count == 1);
+
+        uint8_t* ptr_surviving = nullptr;
+        uint8_t* supp_surviving = nullptr;
+        REQUIRE(
+            ebpf_hash_table_find_with_supplemental(table.get(), key_1.data(), &ptr_surviving, &supp_surviving) ==
+            EBPF_SUCCESS);
+        REQUIRE(supp_surviving == supp_1);
+        REQUIRE(*reinterpret_cast<uint64_t*>(supp_surviving) == 0xCAFEBABE12345678ULL);
+        REQUIRE(memcmp(ptr_surviving, val_3.data(), val_3.size()) == 0);
+
+        // Delete key_1.
+        REQUIRE(ebpf_hash_table_delete(table.get(), nullptr, key_1.data()) == EBPF_SUCCESS);
+        REQUIRE(counters.free_count == 2);
+        REQUIRE(counters.last_supplemental == supp_1);
+
+        epoch_scope.exit();
+    }
+
+    ebpf_epoch_synchronize();
+}
+
 void
 run_in_epoch(std::function<void()> function)
 {
