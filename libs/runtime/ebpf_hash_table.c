@@ -13,25 +13,24 @@
 
 #define EBPF_HASH_TABLE_NOTIFICATION_TYPE_ALL                                              \
     (EBPF_HASH_TABLE_NOTIFICATION_TYPE_ALLOCATE | EBPF_HASH_TABLE_NOTIFICATION_TYPE_FREE | \
-     EBPF_HASH_TABLE_NOTIFICATION_TYPE_USE | EBPF_HASH_TABLE_NOTIFICATION_TYPE_PRE_FREE)
+     EBPF_HASH_TABLE_NOTIFICATION_TYPE_USE | EBPF_HASH_TABLE_NOTIFICATION_TYPE_PRE_FREE |  \
+     EBPF_HASH_TABLE_NOTIFICATION_TYPE_UPDATE)
 
-// Buckets contain an array of pointers to value and keys.
-// Buckets are immutable once inserted in to the hash-table and replaced when
-// modified.
-
-// Layout is:
-// ebpf_hash_table_t.buckets->ebpf_hash_bucket_header_t.entries->data
-// Keys are stored contiguously in ebpf_hash_bucket_header_t for fast
-// searching, data is stored separately to prevent read-copy-update semantics
-// from causing loss of updates.
+// Buckets contain an array of entries (value pointer, optional persistent supplemental
+// metadata pointer, backup bucket pointer, and inline key).
+// Bucket membership (keys and count) is immutable once inserted into the hash-table and
+// replaced on insert/delete. For updates to an existing key, entry->data is atomically
+// swapped via release/acquire semantics while preserving strict epoch-based value immutability.
 
 /**
- * @brief Each bucket entry contains a pointer to the value, the key, and a pointer to pre-allocated memory that can be
- * used to replace the current bucket with a bucket one entry smaller.
+ * @brief Each bucket entry contains a pointer to the value, an optional persistent supplemental
+ * metadata block (allocated on insert, freed on delete), a pointer to pre-allocated memory that
+ * can be used to replace the current bucket with a bucket one entry smaller, and the key bytes.
  */
 typedef struct _ebpf_hash_bucket_entry
 {
     uint8_t* data;
+    uint8_t* supplemental;
     struct _ebpf_hash_bucket_header* backup_bucket;
     uint8_t key[1];
 } ebpf_hash_bucket_entry_t;
@@ -68,8 +67,10 @@ struct _ebpf_hash_table
     size_t max_entry_count;            // Maximum number of entries allowed or EBPF_HASH_TABLE_NO_LIMIT if no maximum.
     uint32_t seed;                     // Seed used for hashing.
     size_t key_size;                   // Size of key.
+    size_t entry_size;                 // Aligned stride of each ebpf_hash_bucket_entry_t in a bucket.
     size_t value_size;                 // Size of value.
     size_t supplemental_value_size;    // Size of supplemental value.
+    size_t padded_supplemental_size;   // Supplemental size padded to 2 * sizeof(void*) for inline value alignment.
     ebpf_hash_table_allocate allocate; // Function to allocate memory.
     ebpf_hash_table_free free;         // Function to free memory.
     ebpf_hash_table_extract_function extract; // Function to extract bytes to hash from key.
@@ -336,27 +337,51 @@ _ebpf_hash_table_compute_bucket_index(_In_ const ebpf_hash_table_t* hash_table, 
 }
 
 /**
- * @brief Given a pointer to a bucket, compute the offset of a bucket entry.
+ * @brief Given a pointer to a bucket, compute the pointer to a bucket entry.
  *
- * @param [in] key_size Size of key.
- * @param [in] bucket Pointer to start of the bucket.
- * @param [in] index Index into the bucket.
+ * @param[in] hash_table Hash table owning the bucket (provides aligned entry_size).
+ * @param[in] bucket Pointer to start of the bucket.
+ * @param[in] index Index into the bucket.
  * @return Pointer to the ebpf_hash_bucket_entry_t.
  */
-static ebpf_hash_bucket_entry_t*
-_ebpf_hash_table_bucket_entry(size_t key_size, _In_ const ebpf_hash_bucket_header_t* bucket, size_t index)
+static inline ebpf_hash_bucket_entry_t*
+_ebpf_hash_table_bucket_entry(
+    _In_ const ebpf_hash_table_t* hash_table, _In_ const ebpf_hash_bucket_header_t* bucket, size_t index)
 {
     uint8_t* offset = (uint8_t*)bucket->entries;
-    size_t entry_size = 0;
     size_t entry_offset = 0;
-    if (ebpf_safe_size_t_add(EBPF_OFFSET_OF(ebpf_hash_bucket_entry_t, key), key_size, &entry_size) != EBPF_SUCCESS) {
-        return NULL;
-    }
-    if (ebpf_safe_size_t_multiply(index, entry_size, &entry_offset) != EBPF_SUCCESS) {
+    if (ebpf_safe_size_t_multiply(index, hash_table->entry_size, &entry_offset) != EBPF_SUCCESS) {
         return NULL;
     }
 
     return (ebpf_hash_bucket_entry_t*)(offset + entry_offset);
+}
+
+/**
+ * @brief Atomically read an entry's value pointer with acquire semantics.
+ */
+static inline uint8_t*
+_ebpf_hash_table_get_entry_data(_In_ const ebpf_hash_bucket_entry_t* entry)
+{
+    return (uint8_t*)ReadSizeTAcquire((ULONG_PTR*)&entry->data);
+}
+
+/**
+ * @brief Atomically publish a new value pointer on an existing entry with release semantics.
+ */
+static inline void
+_ebpf_hash_table_set_entry_data(_Inout_ ebpf_hash_bucket_entry_t* entry, _In_opt_ uint8_t* data)
+{
+    WriteSizeTRelease((ULONG_PTR*)&entry->data, (ULONG_PTR)data);
+}
+
+/**
+ * @brief Return the inline initial value address inside a combined supplemental+value block, or NULL.
+ */
+static inline uint8_t*
+_ebpf_hash_table_inline_data(_In_ const ebpf_hash_table_t* hash_table, _In_opt_ uint8_t* supplemental)
+{
+    return supplemental ? (supplemental + hash_table->padded_supplemental_size) : NULL;
 }
 
 /**
@@ -395,6 +420,7 @@ _ebpf_hash_table_set_bucket(
  * @param[in] old_bucket The immutable bucket to copy.
  * @param[in] key The key to insert.
  * @param[in, out] data The copy of the value to insert. On success the new_bucket owns this memory.
+ * @param[in, out] supplemental Optional persistent supplemental block. On success the new_bucket owns this memory.
  * @param[out] new_bucket The new bucket with the entry inserted. On success the caller owns this memory.
  * @retval EBPF_SUCCESS The operation was successful.
  * @retval EBPF_NO_MEMORY Unable to allocate resources for this operation.
@@ -405,21 +431,17 @@ _ebpf_hash_table_bucket_insert(
     _In_opt_ const ebpf_hash_bucket_header_t* old_bucket,
     _In_ const uint8_t* key,
     _Inout_opt_ uint8_t* data,
+    _Inout_opt_ uint8_t* supplemental,
     _Outptr_ ebpf_hash_bucket_header_t** new_bucket)
 {
     ebpf_result_t result;
-    size_t entry_size = 0;
+    size_t entry_size = hash_table->entry_size;
     size_t old_bucket_size = 0;
     size_t new_bucket_size = 0;
     size_t old_bucket_entry_count = old_bucket ? old_bucket->count : 0;
     size_t new_bucket_entry_count = 0;
     ebpf_hash_bucket_header_t* local_new_bucket = NULL;
     ebpf_hash_bucket_header_t* backup_bucket = NULL;
-
-    result = ebpf_safe_size_t_add(EBPF_OFFSET_OF(ebpf_hash_bucket_entry_t, key), hash_table->key_size, &entry_size);
-    if (result != EBPF_SUCCESS) {
-        goto Done;
-    }
 
     if (old_bucket != NULL) {
         result = ebpf_safe_size_t_multiply(entry_size, old_bucket_entry_count, &old_bucket_size);
@@ -473,9 +495,9 @@ _ebpf_hash_table_bucket_insert(
     // Copy old bucket into new bucket.
     memcpy(local_new_bucket, old_bucket, old_bucket_size);
 
-    // Append new key, data, and backup bucket.
+    // Append new key, data, supplemental pointer, and backup bucket.
     ebpf_hash_bucket_entry_t* entry =
-        _ebpf_hash_table_bucket_entry(hash_table->key_size, local_new_bucket, local_new_bucket->count);
+        _ebpf_hash_table_bucket_entry(hash_table, local_new_bucket, local_new_bucket->count);
     if (entry == NULL) {
         result = EBPF_ARITHMETIC_OVERFLOW;
         goto Done;
@@ -484,6 +506,7 @@ _ebpf_hash_table_bucket_insert(
     entry->backup_bucket = backup_bucket;
     backup_bucket = NULL;
     entry->data = data;
+    entry->supplemental = supplemental;
     memcpy(entry->key, key, hash_table->key_size);
     local_new_bucket->count++;
 
@@ -520,8 +543,7 @@ static ebpf_result_t
 _ebpf_hash_table_bucket_delete_validate(
     _In_ const ebpf_hash_table_t* hash_table, _In_ const ebpf_hash_bucket_header_t* old_bucket)
 {
-    ebpf_hash_bucket_entry_t* last_entry =
-        _ebpf_hash_table_bucket_entry(hash_table->key_size, old_bucket, old_bucket->count - 1);
+    ebpf_hash_bucket_entry_t* last_entry = _ebpf_hash_table_bucket_entry(hash_table, old_bucket, old_bucket->count - 1);
     if (last_entry == NULL) {
         return EBPF_ARITHMETIC_OVERFLOW;
     }
@@ -534,7 +556,7 @@ _ebpf_hash_table_bucket_delete_validate(
     ebpf_assert_assume(backup_bucket != NULL);
     ebpf_assert(backup_bucket->count == old_bucket->count - 1);
 
-    return (_ebpf_hash_table_bucket_entry(hash_table->key_size, backup_bucket, old_bucket->count - 2) == NULL)
+    return (_ebpf_hash_table_bucket_entry(hash_table, backup_bucket, old_bucket->count - 2) == NULL)
                ? EBPF_ARITHMETIC_OVERFLOW
                : EBPF_SUCCESS;
 }
@@ -560,8 +582,7 @@ _ebpf_hash_table_bucket_delete(
     _Outptr_result_maybenull_ ebpf_hash_bucket_header_t** new_bucket)
 {
     ebpf_result_t result = EBPF_SUCCESS;
-    ebpf_hash_bucket_entry_t* last_entry =
-        _ebpf_hash_table_bucket_entry(hash_table->key_size, old_bucket, old_bucket->count - 1);
+    ebpf_hash_bucket_entry_t* last_entry = _ebpf_hash_table_bucket_entry(hash_table, old_bucket, old_bucket->count - 1);
     if (last_entry == NULL) {
         result = EBPF_ARITHMETIC_OVERFLOW;
         goto Done;
@@ -579,29 +600,29 @@ _ebpf_hash_table_bucket_delete(
     // Reset bucket entry count.
     backup_bucket->count = 0;
 
-    // Copy key and value from each entry into the backup bucket.
+    // Copy key, value, and supplemental pointer from each surviving entry into the backup bucket.
     for (size_t index = 0; index < old_bucket->count; index++) {
         if (index == key_index) {
             continue;
         }
-        const ebpf_hash_bucket_entry_t* old_entry =
-            _ebpf_hash_table_bucket_entry(hash_table->key_size, old_bucket, index);
+        const ebpf_hash_bucket_entry_t* old_entry = _ebpf_hash_table_bucket_entry(hash_table, old_bucket, index);
         ebpf_hash_bucket_entry_t* new_entry =
-            _ebpf_hash_table_bucket_entry(hash_table->key_size, backup_bucket, backup_bucket->count);
+            _ebpf_hash_table_bucket_entry(hash_table, backup_bucket, backup_bucket->count);
         if (old_entry == NULL || new_entry == NULL) {
             result = EBPF_ARITHMETIC_OVERFLOW;
             goto Done;
         }
 
         new_entry->data = old_entry->data;
+        new_entry->supplemental = old_entry->supplemental;
         memcpy(new_entry->key, old_entry->key, hash_table->key_size);
         backup_bucket->count++;
     }
 
-    // Copy each entries backup bucket into the backup bucket.
+    // Copy each entry's backup bucket into the backup bucket.
     for (size_t index = 0; index < old_bucket->count - 1; index++) {
-        ebpf_hash_bucket_entry_t* old_entry = _ebpf_hash_table_bucket_entry(hash_table->key_size, old_bucket, index);
-        ebpf_hash_bucket_entry_t* new_entry = _ebpf_hash_table_bucket_entry(hash_table->key_size, backup_bucket, index);
+        ebpf_hash_bucket_entry_t* old_entry = _ebpf_hash_table_bucket_entry(hash_table, old_bucket, index);
+        ebpf_hash_bucket_entry_t* new_entry = _ebpf_hash_table_bucket_entry(hash_table, backup_bucket, index);
         if (old_entry == NULL || new_entry == NULL) {
             result = EBPF_ARITHMETIC_OVERFLOW;
             goto Done;
@@ -624,75 +645,11 @@ Done:
 }
 
 /**
- * @brief Build a new bucket with the given entry updated.
- * Caller must free the old bucket.
- * Caller must ensure that the entry is in the bucket.
+ * @brief Perform an atomic update, insert, or delete in a hash table bucket.
  *
- * @param[in] hash_table Hash table.
- * @param[in] old_bucket The immutable old bucket to copy.
- * @param[in] key_index The location of the key to update.
- * @param[in, out] data A copy of the data to update.
- * @param[out] new_bucket The new bucket with the entry updated. On success the caller owns this memory.
- *
- * @retval EBPF_SUCCESS The operation was successful.
- * @retval EBPF_NO_MEMORY Unable to allocate memory for the new bucket.
- */
-static ebpf_result_t
-_ebpf_hash_table_bucket_update(
-    _Inout_ ebpf_hash_table_t* hash_table,
-    _In_ const ebpf_hash_bucket_header_t* old_bucket,
-    size_t key_index,
-    _Inout_opt_ uint8_t* data,
-    _Outptr_ ebpf_hash_bucket_header_t** new_bucket)
-{
-    ebpf_result_t result;
-    size_t entry_size = 0;
-    size_t old_bucket_size = 0;
-    ebpf_hash_bucket_header_t* local_new_bucket = NULL;
-
-    result = ebpf_safe_size_t_add(EBPF_OFFSET_OF(ebpf_hash_bucket_entry_t, key), hash_table->key_size, &entry_size);
-    if (result != EBPF_SUCCESS) {
-        goto Done;
-    }
-    result = ebpf_safe_size_t_multiply(entry_size, old_bucket->count, &old_bucket_size);
-    if (result != EBPF_SUCCESS) {
-        goto Done;
-    }
-    result = ebpf_safe_size_t_add(old_bucket_size, sizeof(ebpf_hash_bucket_header_t), &old_bucket_size);
-    if (result != EBPF_SUCCESS) {
-        goto Done;
-    }
-
-    // Allocate new bucket.
-    local_new_bucket = hash_table->allocate(old_bucket_size, hash_table->allocation_tag);
-    if (!local_new_bucket) {
-        result = EBPF_NO_MEMORY;
-        goto Done;
-    }
-
-    // Copy old bucket into new bucket.
-    memcpy(local_new_bucket, old_bucket, old_bucket_size);
-
-    ebpf_hash_bucket_entry_t* entry = _ebpf_hash_table_bucket_entry(hash_table->key_size, local_new_bucket, key_index);
-    if (entry == NULL) {
-        result = EBPF_ARITHMETIC_OVERFLOW;
-        goto Done;
-    }
-
-    entry->data = data;
-
-    *new_bucket = local_new_bucket;
-    local_new_bucket = NULL;
-    result = EBPF_SUCCESS;
-
-Done:
-    hash_table->free(local_new_bucket);
-    return result;
-}
-
-/**
- * @brief Perform an atomic replacement of a bucket in the hash table.
- * Operations include insert, update and delete of elements.
+ * Existing-key updates swap entry->data atomically via release/acquire semantics without
+ * copying the bucket or reinitializing persistent supplemental metadata, while preserving
+ * strict epoch-deferred reclamation of the previous value buffer.
  *
  * @param[in] hash_table Hash table to update.
  * @param[in] operation_context Context to pass to notification functions.
@@ -716,138 +673,222 @@ _ebpf_hash_table_replace_bucket(
     size_t index;
     uint32_t bucket_index;
     uint8_t* old_data = NULL;
+    uint8_t* old_supplemental = NULL;
     uint8_t* new_data = NULL;
+    uint8_t* new_supplemental = NULL;
+    uint8_t* updated_supplemental = NULL;
     ebpf_hash_bucket_header_t* old_bucket = NULL;
     ebpf_hash_bucket_header_t* new_bucket = NULL;
-    // Tracks whether ALLOCATE notification for new_data succeeded.
-    // If notification fails, new_data cannot be assumed to be initialized, and we must not invoke FREE notification.
+    ebpf_hash_bucket_entry_t* existing_entry = NULL;
+    // Tracks whether ALLOCATE notification for new insert succeeded.
+    // If notification fails, cleanup must not invoke FREE notification.
     bool new_data_notified = false;
-    // Tracks whether FREE notification for old_data was already sent (for the delete case, under the bucket lock).
+    // Tracks whether FREE notification for old entry was already sent (for the delete case, under the bucket lock).
     bool old_data_notified = false;
+    // True when an existing entry's data pointer was swapped in place without replacing the bucket.
+    bool entry_updated_in_bucket = false;
 
     bucket_index = _ebpf_hash_table_compute_bucket_index(hash_table, key);
 
     // Lock the bucket.
     ebpf_lock_state_t state = ebpf_lock_lock(&hash_table->buckets[bucket_index].lock);
 
-    // Make a copy of the value to insert.
-    if (operation != EBPF_HASH_BUCKET_OPERATION_DELETE) {
-        new_data = hash_table->allocate(
-            hash_table->value_size + hash_table->supplemental_value_size, hash_table->allocation_tag);
-        if (!new_data) {
-            result = EBPF_NO_MEMORY;
-            goto Done;
-        }
-        // If the value is NULL, then the caller wants to insert a zeroed value.
-        if (value) {
-            memcpy(new_data, value, hash_table->value_size);
-        } else {
-            memset(new_data, 0, hash_table->value_size + hash_table->supplemental_value_size);
-        }
-        if (hash_table->notification_callback &&
-            (hash_table->notification_flags & EBPF_HASH_TABLE_NOTIFICATION_TYPE_ALLOCATE)) {
-            result = hash_table->notification_callback(
-                hash_table->notification_context,
-                operation_context,
-                EBPF_HASH_TABLE_NOTIFICATION_TYPE_ALLOCATE,
-                key,
-                new_data);
-            if (result != EBPF_SUCCESS) {
-                // new_data cannot be assumed to be initialized.
-                // Skip FREE notification on new_data in cleanup.
-                goto Done;
-            }
-            new_data_notified = true;
-        }
-    }
-
-    // Find the old bucket.
+    // Find the old bucket and search for the key before allocating anything.
     old_bucket = _ebpf_hash_table_get_bucket(hash_table, bucket_index);
     size_t old_bucket_count = old_bucket ? old_bucket->count : 0;
 
-    // Find the entry in the bucket, if any.
     for (index = 0; index < old_bucket_count; index++) {
-        ebpf_hash_bucket_entry_t* entry = _ebpf_hash_table_bucket_entry(hash_table->key_size, old_bucket, index);
+        ebpf_hash_bucket_entry_t* entry = _ebpf_hash_table_bucket_entry(hash_table, old_bucket, index);
         if (entry == NULL) {
             result = EBPF_ARITHMETIC_OVERFLOW;
+            old_bucket = NULL;
             goto Done;
         }
         if (_ebpf_hash_table_compare(hash_table, key, entry->key) == 0) {
+            existing_entry = entry;
             old_data = entry->data;
+            old_supplemental = entry->supplemental;
             break;
         }
     }
 
+    // Validate operation preconditions against lookup result before allocating.
     switch (operation) {
     case EBPF_HASH_BUCKET_OPERATION_INSERT_OR_UPDATE:
-        if (index == old_bucket_count) {
-            result = _ebpf_hash_table_bucket_insert(hash_table, old_bucket, key, new_data, &new_bucket);
-        } else {
-            result = _ebpf_hash_table_bucket_update(hash_table, old_bucket, index, new_data, &new_bucket);
-        }
         break;
     case EBPF_HASH_BUCKET_OPERATION_INSERT:
-        if (index != old_bucket_count) {
+        if (existing_entry != NULL) {
             result = EBPF_OBJECT_ALREADY_EXISTS;
-        } else {
-            result = _ebpf_hash_table_bucket_insert(hash_table, old_bucket, key, new_data, &new_bucket);
+            old_bucket = NULL;
+            old_data = NULL;
+            old_supplemental = NULL;
+            goto Done;
         }
         break;
     case EBPF_HASH_BUCKET_OPERATION_UPDATE:
-        if (index == old_bucket_count) {
+        if (existing_entry == NULL) {
             result = EBPF_KEY_NOT_FOUND;
-        } else {
-            result = _ebpf_hash_table_bucket_update(hash_table, old_bucket, index, new_data, &new_bucket);
+            old_bucket = NULL;
+            goto Done;
         }
         break;
     case EBPF_HASH_BUCKET_OPERATION_DELETE:
-        if (index == old_bucket_count) {
+        if (existing_entry == NULL) {
             result = EBPF_KEY_NOT_FOUND;
-        } else {
-            result = _ebpf_hash_table_bucket_delete_validate(hash_table, old_bucket);
-            if (result != EBPF_SUCCESS) {
-                break;
-            }
-            if (hash_table->notification_callback &&
-                (hash_table->notification_flags & EBPF_HASH_TABLE_NOTIFICATION_TYPE_PRE_FREE)) {
-                result = hash_table->notification_callback(
-                    hash_table->notification_context,
-                    operation_context,
-                    EBPF_HASH_TABLE_NOTIFICATION_TYPE_PRE_FREE,
-                    key,
-                    old_data);
-                old_data_notified = true;
-                if (result != EBPF_SUCCESS) {
-                    // Do not modify the hash table if the delete notification fails.
-                    break;
-                }
-            }
-            // No failure path after successful delete notification.
-            result = _ebpf_hash_table_bucket_delete(hash_table, old_bucket, index, &new_bucket);
-            ebpf_assert(result == EBPF_SUCCESS);
+            old_bucket = NULL;
+            goto Done;
         }
         break;
     default:
         result = EBPF_INVALID_ARGUMENT;
-        break;
-    }
-
-    if (result != EBPF_SUCCESS) {
         old_bucket = NULL;
         old_data = NULL;
+        old_supplemental = NULL;
         goto Done;
     }
 
-    // If a value was inserted and deleted, the count of values in the hash table did not change.
+    if (operation == EBPF_HASH_BUCKET_OPERATION_DELETE) {
+        result = _ebpf_hash_table_bucket_delete_validate(hash_table, old_bucket);
+        if (result != EBPF_SUCCESS) {
+            old_bucket = NULL;
+            old_data = NULL;
+            old_supplemental = NULL;
+            goto Done;
+        }
+        if (hash_table->notification_callback &&
+            (hash_table->notification_flags & EBPF_HASH_TABLE_NOTIFICATION_TYPE_PRE_FREE)) {
+            uint8_t* notify_target = old_supplemental ? old_supplemental : old_data;
+            result = hash_table->notification_callback(
+                hash_table->notification_context,
+                operation_context,
+                EBPF_HASH_TABLE_NOTIFICATION_TYPE_PRE_FREE,
+                key,
+                notify_target);
+            old_data_notified = true;
+            if (result != EBPF_SUCCESS) {
+                // Do not modify the hash table if the delete notification fails.
+                old_bucket = NULL;
+                old_data = NULL;
+                old_supplemental = NULL;
+                goto Done;
+            }
+        }
+        // No failure path after successful delete notification.
+        result = _ebpf_hash_table_bucket_delete(hash_table, old_bucket, index, &new_bucket);
+        ebpf_assert(result == EBPF_SUCCESS);
 
-    // Update the bucket in the hash table.
-    // From this point on the new bucket is immutable.
+        _ebpf_hash_table_set_bucket(hash_table, bucket_index, new_bucket);
+        new_bucket = NULL;
+        goto Done;
+    }
+
+    if (existing_entry != NULL) {
+        // Fast path: existing-key update.
+        // Allocate only the new value buffer and swap entry->data atomically;
+        // bucket and persistent supplemental metadata remain in place.
+        new_data = hash_table->allocate(hash_table->value_size, hash_table->allocation_tag);
+        if (!new_data) {
+            result = EBPF_NO_MEMORY;
+            old_bucket = NULL;
+            old_data = NULL;
+            old_supplemental = NULL;
+            goto Done;
+        }
+        if (value) {
+            memcpy(new_data, value, hash_table->value_size);
+        } else {
+            memset(new_data, 0, hash_table->value_size);
+        }
+
+        _ebpf_hash_table_set_entry_data(existing_entry, new_data);
+        new_data = NULL;
+        old_bucket = NULL;
+        entry_updated_in_bucket = true;
+
+        // If the entry has persistent supplemental metadata, keep it alive across the update
+        // and only notify UPDATE (instead of FREE/ALLOCATE). Free old_data only if it was not
+        // the inline value stored inside the combined supplemental+value allocation.
+        if (old_supplemental != NULL) {
+            updated_supplemental = old_supplemental;
+            if (old_data == _ebpf_hash_table_inline_data(hash_table, old_supplemental)) {
+                old_data = NULL;
+            }
+            old_supplemental = NULL;
+            old_data_notified = true;
+        }
+        goto Done;
+    }
+
+    // New-key insert: allocate value (combined with persistent supplemental metadata when configured).
+    if (hash_table->supplemental_value_size > 0) {
+        new_supplemental = hash_table->allocate(
+            hash_table->padded_supplemental_size + hash_table->value_size, hash_table->allocation_tag);
+        if (!new_supplemental) {
+            result = EBPF_NO_MEMORY;
+            old_bucket = NULL;
+            goto Done;
+        }
+        new_data = _ebpf_hash_table_inline_data(hash_table, new_supplemental);
+        if (value) {
+            memcpy(new_data, value, hash_table->value_size);
+        } else {
+            memset(new_data, 0, hash_table->value_size);
+        }
+    } else {
+        new_data = hash_table->allocate(hash_table->value_size, hash_table->allocation_tag);
+        if (!new_data) {
+            result = EBPF_NO_MEMORY;
+            old_bucket = NULL;
+            goto Done;
+        }
+        if (value) {
+            memcpy(new_data, value, hash_table->value_size);
+        } else {
+            memset(new_data, 0, hash_table->value_size);
+        }
+    }
+
+    if (hash_table->notification_callback &&
+        (hash_table->notification_flags & EBPF_HASH_TABLE_NOTIFICATION_TYPE_ALLOCATE)) {
+        uint8_t* notify_target = new_supplemental ? new_supplemental : new_data;
+        result = hash_table->notification_callback(
+            hash_table->notification_context,
+            operation_context,
+            EBPF_HASH_TABLE_NOTIFICATION_TYPE_ALLOCATE,
+            key,
+            notify_target);
+        if (result != EBPF_SUCCESS) {
+            // Skip FREE notification on new allocation in cleanup.
+            old_bucket = NULL;
+            goto Done;
+        }
+        new_data_notified = true;
+    }
+
+    result = _ebpf_hash_table_bucket_insert(hash_table, old_bucket, key, new_data, new_supplemental, &new_bucket);
+    if (result != EBPF_SUCCESS) {
+        old_bucket = NULL;
+        goto Done;
+    }
+
+    // Publish the new bucket.
     _ebpf_hash_table_set_bucket(hash_table, bucket_index, new_bucket);
     new_data = NULL;
+    new_supplemental = NULL;
     new_bucket = NULL;
 
 Done:
     ebpf_lock_unlock(&hash_table->buckets[bucket_index].lock, state);
+
+    if (entry_updated_in_bucket && updated_supplemental != NULL && hash_table->notification_callback &&
+        (hash_table->notification_flags & EBPF_HASH_TABLE_NOTIFICATION_TYPE_UPDATE)) {
+        (void)hash_table->notification_callback(
+            hash_table->notification_context,
+            operation_context,
+            EBPF_HASH_TABLE_NOTIFICATION_TYPE_UPDATE,
+            key,
+            updated_supplemental);
+    }
 
     if (hash_table->notification_callback &&
         ((hash_table->notification_flags & EBPF_HASH_TABLE_NOTIFICATION_TYPE_FREE) ||
@@ -856,26 +897,40 @@ Done:
             (hash_table->notification_flags & EBPF_HASH_TABLE_NOTIFICATION_TYPE_PRE_FREE)
                 ? EBPF_HASH_TABLE_NOTIFICATION_TYPE_PRE_FREE
                 : EBPF_HASH_TABLE_NOTIFICATION_TYPE_FREE;
-        if (new_data && new_data_notified) {
+        if ((new_supplemental || new_data) && new_data_notified) {
+            uint8_t* notify_target = new_supplemental ? new_supplemental : new_data;
             // Ignore return value from FREE notification during cleanup.
             (void)hash_table->notification_callback(
-                hash_table->notification_context, operation_context, type, key, new_data);
+                hash_table->notification_context, operation_context, type, key, notify_target);
         }
-        if (old_data && !old_data_notified) {
-            // Old data leaves the hash table due to an update/replace.
-            // Ignore return value from FREE notification.
+        if ((old_supplemental || old_data) && !old_data_notified) {
+            uint8_t* notify_target = old_supplemental ? old_supplemental : old_data;
+            // Old entry leaves the hash table due to delete or non-supplemental update.
             (void)hash_table->notification_callback(
-                hash_table->notification_context, operation_context, type, key, old_data);
+                hash_table->notification_context, operation_context, type, key, notify_target);
         }
     }
 
-    // Free new_data if any. This occurs if the insert failed.
-    hash_table->free(new_data);
-    // Free old_data if any. This occurs if a delete or update succeeded.
-    hash_table->free(old_data);
+    // Free failed insert allocation, if any. When new_supplemental is non-NULL, it owns new_data inline.
+    if (new_supplemental != NULL) {
+        hash_table->free(new_supplemental);
+    } else {
+        hash_table->free(new_data);
+    }
+
+    // Free replaced/deleted old value and supplemental block, if any.
+    if (old_supplemental != NULL) {
+        if (old_data != NULL && old_data != _ebpf_hash_table_inline_data(hash_table, old_supplemental)) {
+            hash_table->free(old_data);
+        }
+        hash_table->free(old_supplemental);
+    } else {
+        hash_table->free(old_data);
+    }
+
     // The new bucket should always be inserted into the hash table.
     ebpf_assert(new_bucket == NULL);
-    // Free the old bucket if any. This occurs if a insert, delete, or update succeeded.
+    // Free the old bucket if any. This occurs if an insert or delete succeeded.
     hash_table->free(old_bucket);
     return result;
 }
@@ -901,6 +956,36 @@ ebpf_hash_table_create(_Out_ ebpf_hash_table_t** hash_table, _In_ const ebpf_has
         bucket_count = 1ull << (msb_index + 1ull);
     }
 
+    size_t entry_size = 0;
+    size_t padded_supplemental_size = 0;
+
+    // Precompute pointer-aligned bucket entry stride so entry->data is always
+    // naturally aligned for atomic release/acquire swaps regardless of key_size.
+    retval = ebpf_safe_size_t_add(EBPF_OFFSET_OF(ebpf_hash_bucket_entry_t, key), options->key_size, &entry_size);
+    if (retval != EBPF_SUCCESS) {
+        goto Done;
+    }
+    retval = ebpf_safe_size_t_add(entry_size, sizeof(void*) - 1, &entry_size);
+    if (retval != EBPF_SUCCESS) {
+        goto Done;
+    }
+    entry_size &= ~((size_t)sizeof(void*) - 1);
+
+    if (options->supplemental_value_size > 0) {
+        size_t value_alignment = sizeof(void*) * 2;
+        retval = ebpf_safe_size_t_add(options->supplemental_value_size, value_alignment - 1, &padded_supplemental_size);
+        if (retval != EBPF_SUCCESS) {
+            goto Done;
+        }
+        padded_supplemental_size &= ~(value_alignment - 1);
+
+        size_t combined_size = 0;
+        retval = ebpf_safe_size_t_add(padded_supplemental_size, options->value_size, &combined_size);
+        if (retval != EBPF_SUCCESS) {
+            goto Done;
+        }
+    }
+
     retval = ebpf_safe_size_t_multiply(sizeof(ebpf_hash_bucket_header_and_lock_t), bucket_count, &table_size);
     if (retval != EBPF_SUCCESS) {
         goto Done;
@@ -917,7 +1002,10 @@ ebpf_hash_table_create(_Out_ ebpf_hash_table_t** hash_table, _In_ const ebpf_has
     }
 
     table->key_size = options->key_size;
+    table->entry_size = entry_size;
     table->value_size = options->value_size;
+    table->supplemental_value_size = options->supplemental_value_size;
+    table->padded_supplemental_size = padded_supplemental_size;
     table->allocate = allocate;
     table->free = free;
     table->allocation_tag = allocation_tag;
@@ -936,7 +1024,6 @@ ebpf_hash_table_create(_Out_ ebpf_hash_table_t** hash_table, _In_ const ebpf_has
     // If notification callback is provided, at least one notification flag must be set.
     ebpf_assert(!options->notification_callback || options->notification_flags);
 
-    table->supplemental_value_size = options->supplemental_value_size;
     table->notification_context = options->notification_context;
     table->notification_callback = options->notification_callback;
 
@@ -975,12 +1062,19 @@ ebpf_hash_table_destroy(_In_opt_ _Post_ptr_invalid_ ebpf_hash_table_t* hash_tabl
         if (bucket) {
             size_t inner_index;
             for (inner_index = 0; inner_index < bucket->count; inner_index++) {
-                ebpf_hash_bucket_entry_t* entry =
-                    _ebpf_hash_table_bucket_entry(hash_table->key_size, bucket, inner_index);
+                ebpf_hash_bucket_entry_t* entry = _ebpf_hash_table_bucket_entry(hash_table, bucket, inner_index);
                 if (entry == NULL) {
                     break;
                 }
-                hash_table->free(entry->data);
+                if (entry->supplemental != NULL) {
+                    if (entry->data != NULL &&
+                        entry->data != _ebpf_hash_table_inline_data(hash_table, entry->supplemental)) {
+                        hash_table->free(entry->data);
+                    }
+                    hash_table->free(entry->supplemental);
+                } else {
+                    hash_table->free(entry->data);
+                }
                 hash_table->free(entry->backup_bucket);
             }
             hash_table->free(bucket);
@@ -991,13 +1085,22 @@ ebpf_hash_table_destroy(_In_opt_ _Post_ptr_invalid_ ebpf_hash_table_t* hash_tabl
 }
 
 _Must_inspect_result_ ebpf_result_t
-ebpf_hash_table_find(_In_ const ebpf_hash_table_t* hash_table, _In_ const uint8_t* key, _Outptr_ uint8_t** value)
+ebpf_hash_table_find_with_supplemental(
+    _In_ const ebpf_hash_table_t* hash_table,
+    _In_ const uint8_t* key,
+    _Outptr_ uint8_t** value,
+    _Outptr_opt_result_maybenull_ uint8_t** supplemental_value)
 {
     ebpf_result_t retval;
     uint32_t bucket_index;
     uint8_t* data = NULL;
+    uint8_t* supplemental = NULL;
     size_t index;
     ebpf_hash_bucket_header_t* bucket;
+
+    if (supplemental_value != NULL) {
+        *supplemental_value = NULL;
+    }
 
     if (!hash_table || !key) {
         retval = EBPF_INVALID_ARGUMENT;
@@ -1012,13 +1115,14 @@ ebpf_hash_table_find(_In_ const ebpf_hash_table_t* hash_table, _In_ const uint8_
     }
 
     for (index = 0; index < bucket->count; index++) {
-        ebpf_hash_bucket_entry_t* entry = _ebpf_hash_table_bucket_entry(hash_table->key_size, bucket, index);
+        ebpf_hash_bucket_entry_t* entry = _ebpf_hash_table_bucket_entry(hash_table, bucket, index);
         if (entry == NULL) {
             retval = EBPF_INVALID_ARGUMENT;
             goto Done;
         }
         if (_ebpf_hash_table_compare(hash_table, key, entry->key) == 0) {
-            data = entry->data;
+            data = _ebpf_hash_table_get_entry_data(entry);
+            supplemental = entry->supplemental;
             break;
         }
     }
@@ -1031,14 +1135,27 @@ ebpf_hash_table_find(_In_ const ebpf_hash_table_t* hash_table, _In_ const uint8_
     PrefetchForWrite(data);
 
     *value = data;
+    if (supplemental_value != NULL) {
+        *supplemental_value = supplemental;
+    }
     if (hash_table->notification_callback && (hash_table->notification_flags & EBPF_HASH_TABLE_NOTIFICATION_TYPE_USE)) {
         // Ignore return value from use notification.
         hash_table->notification_callback(
-            hash_table->notification_context, NULL, EBPF_HASH_TABLE_NOTIFICATION_TYPE_USE, key, data);
+            hash_table->notification_context,
+            NULL,
+            EBPF_HASH_TABLE_NOTIFICATION_TYPE_USE,
+            key,
+            supplemental ? supplemental : data);
     }
     retval = EBPF_SUCCESS;
 Done:
     return retval;
+}
+
+_Must_inspect_result_ ebpf_result_t
+ebpf_hash_table_find(_In_ const ebpf_hash_table_t* hash_table, _In_ const uint8_t* key, _Outptr_ uint8_t** value)
+{
+    return ebpf_hash_table_find_with_supplemental(hash_table, key, value, NULL);
 }
 
 _Must_inspect_result_ ebpf_result_t
@@ -1126,7 +1243,7 @@ ebpf_hash_table_next_key_pointer_and_value(
 
         // Pick first entry if no previous key.
         if (!previous_key) {
-            next_entry = _ebpf_hash_table_bucket_entry(hash_table->key_size, bucket, 0);
+            next_entry = _ebpf_hash_table_bucket_entry(hash_table, bucket, 0);
             if (!next_entry) {
                 result = EBPF_INVALID_ARGUMENT;
                 goto Done;
@@ -1135,7 +1252,7 @@ ebpf_hash_table_next_key_pointer_and_value(
         }
 
         for (data_index = 0; data_index < bucket->count; data_index++) {
-            ebpf_hash_bucket_entry_t* entry = _ebpf_hash_table_bucket_entry(hash_table->key_size, bucket, data_index);
+            ebpf_hash_bucket_entry_t* entry = _ebpf_hash_table_bucket_entry(hash_table, bucket, data_index);
             if (!entry) {
                 result = EBPF_INVALID_ARGUMENT;
                 goto Done;
@@ -1175,7 +1292,7 @@ ebpf_hash_table_next_key_pointer_and_value(
     result = EBPF_SUCCESS;
 
     if (value) {
-        *value = next_entry->data;
+        *value = _ebpf_hash_table_get_entry_data(next_entry);
     }
 
     *next_key_pointer = next_entry->key;
@@ -1260,12 +1377,12 @@ ebpf_hash_table_iterate(
         }
         // Copy the keys and values.
         for (size_t i = 0; i < next_bucket_count; i++) {
-            ebpf_hash_bucket_entry_t* entry = _ebpf_hash_table_bucket_entry(hash_table->key_size, bucket_header, i);
+            ebpf_hash_bucket_entry_t* entry = _ebpf_hash_table_bucket_entry(hash_table, bucket_header, i);
             if (!entry) {
                 return EBPF_INVALID_ARGUMENT;
             }
             keys[index] = entry->key;
-            values[index] = entry->data;
+            values[index] = _ebpf_hash_table_get_entry_data(entry);
             index++;
             remaining_space--;
         }
@@ -1301,15 +1418,16 @@ ebpf_hash_table_next_key_and_value_sorted(
             continue;
         }
         for (size_t i = 0; i < bucket_header->count; i++) {
-            ebpf_hash_bucket_entry_t* entry = _ebpf_hash_table_bucket_entry(hash_table->key_size, bucket_header, i);
+            ebpf_hash_bucket_entry_t* entry = _ebpf_hash_table_bucket_entry(hash_table, bucket_header, i);
             if (!entry) {
                 return EBPF_INVALID_ARGUMENT;
             }
             if (previous_key == NULL || compare(previous_key, entry->key) < 0) {
                 if (next_key_pointer == NULL || compare(next_key_pointer, entry->key) > 0) {
-                    if (filter(filter_context, entry->key, entry->data)) {
+                    uint8_t* entry_data = _ebpf_hash_table_get_entry_data(entry);
+                    if (filter(filter_context, entry->key, entry_data)) {
                         next_key_pointer = entry->key;
-                        next_value_pointer = entry->data;
+                        next_value_pointer = entry_data;
                     }
                 }
             }

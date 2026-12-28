@@ -1388,19 +1388,6 @@ Exit:
 }
 
 /**
- * @brief Given a pointer to a value, return a pointer to the supplemental value.
- *
- * @param[in] map Pointer to the map, used to determine the size of the value.
- * @param[in] value Pointer to the value.
- * @return Pointer to the supplemental value.
- */
-static uint8_t*
-_get_supplemental_value(_In_ const ebpf_core_map_t* map, _In_ uint8_t* value)
-{
-    return value + EBPF_PAD_8(map->ebpf_map_definition.value_size);
-}
-
-/**
  * @brief Helper function to translate generation into key state.
  *
  * @param[in] map Pointer to the map. Used to determine the current generation.
@@ -1593,12 +1580,16 @@ _lru_hash_table_notification(
 {
     UNREFERENCED_PARAMETER(operation_context);
     ebpf_core_lru_map_t* lru_map = (ebpf_core_lru_map_t*)context;
-    ebpf_lru_entry_t* entry = (ebpf_lru_entry_t*)_get_supplemental_value(&lru_map->core_map, value);
+    // The hash table passes the persistent supplemental metadata block directly.
+    ebpf_lru_entry_t* entry = (ebpf_lru_entry_t*)value;
     // Map the current CPU to a partition.
     uint32_t partition = _get_lru_partition(lru_map);
     switch (type) {
     case EBPF_HASH_TABLE_NOTIFICATION_TYPE_ALLOCATE:
         _initialize_lru_entry(lru_map, entry, partition, key);
+        break;
+    case EBPF_HASH_TABLE_NOTIFICATION_TYPE_UPDATE:
+        _insert_into_hot_list(lru_map, partition, entry);
         break;
     case EBPF_HASH_TABLE_NOTIFICATION_TYPE_FREE:
         _uninitialize_lru_entry(lru_map, entry);
@@ -1629,26 +1620,7 @@ _create_lru_hash_map(
         goto Exit;
     }
 
-    size_t lru_entry_size = EBPF_LRU_ENTRY_SIZE(partition_count, map_definition->key_size);
-
-    // Align the supplemental value to 8 byte boundary.
-    // Pad value_size to next 8 byte boundary and subtract the value_size to get the padding.
-    size_t padded_value_size = 0;
-    size_t value_padding = 0;
-    size_t supplemental_value_size;
-    retval = ebpf_safe_size_t_add(map_definition->value_size, 7, &padded_value_size);
-    if (retval != EBPF_SUCCESS) {
-        goto Exit;
-    }
-    padded_value_size &= ~((size_t)7);
-    retval = ebpf_safe_size_t_subtract(padded_value_size, map_definition->value_size, &value_padding);
-    if (retval != EBPF_SUCCESS) {
-        goto Exit;
-    }
-    retval = ebpf_safe_size_t_add(lru_entry_size, value_padding, &supplemental_value_size);
-    if (retval != EBPF_SUCCESS) {
-        goto Exit;
-    }
+    size_t supplemental_value_size = EBPF_LRU_ENTRY_SIZE(partition_count, map_definition->key_size);
 
     size_t lru_map_size;
     retval = ebpf_safe_size_t_multiply(sizeof(ebpf_lru_partition_t), partition_count, &lru_map_size);
@@ -1661,8 +1633,9 @@ _create_lru_hash_map(
         goto Exit;
     }
 
-    ebpf_hash_table_notification_type_t notification_types =
-        EBPF_HASH_TABLE_NOTIFICATION_TYPE_ALLOCATE | EBPF_HASH_TABLE_NOTIFICATION_TYPE_FREE;
+    ebpf_hash_table_notification_type_t notification_types = EBPF_HASH_TABLE_NOTIFICATION_TYPE_ALLOCATE |
+                                                             EBPF_HASH_TABLE_NOTIFICATION_TYPE_UPDATE |
+                                                             EBPF_HASH_TABLE_NOTIFICATION_TYPE_FREE;
 
     retval = _create_hash_map_internal(
         lru_map_size,
@@ -1882,6 +1855,7 @@ _find_lru_hash_map_entry(
     _Inout_ ebpf_core_map_t* map, _In_opt_ const uint8_t* key, uint64_t flags, _Outptr_ uint8_t** data)
 {
     uint8_t* value = NULL;
+    uint8_t* supplemental = NULL;
     bool delete_on_success = (flags & EBPF_MAP_FIND_FLAG_DELETE) != 0;
     bool is_kernel_mode_access = (flags & EBPF_MAP_FLAG_HELPER) != 0;
 
@@ -1889,8 +1863,10 @@ _find_lru_hash_map_entry(
         return EBPF_INVALID_ARGUMENT;
     }
 
-    if (ebpf_hash_table_find((ebpf_hash_table_t*)map->data, key, &value) != EBPF_SUCCESS) {
+    if (ebpf_hash_table_find_with_supplemental((ebpf_hash_table_t*)map->data, key, &value, &supplemental) !=
+        EBPF_SUCCESS) {
         value = NULL;
+        supplemental = NULL;
     }
 
     if (delete_on_success) {
@@ -1902,7 +1878,7 @@ _find_lru_hash_map_entry(
     } else if (value != NULL && is_kernel_mode_access) {
         // For LRU maps, update the hot list only for kernel mode accesses.
         ebpf_core_lru_map_t* lru_map = (ebpf_core_lru_map_t*)map;
-        ebpf_lru_entry_t* entry = (ebpf_lru_entry_t*)_get_supplemental_value(&lru_map->core_map, value);
+        ebpf_lru_entry_t* entry = (ebpf_lru_entry_t*)supplemental;
         uint32_t partition = _get_lru_partition(lru_map);
         _insert_into_hot_list(lru_map, partition, entry);
     }
