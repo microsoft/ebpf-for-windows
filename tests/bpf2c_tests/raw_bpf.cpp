@@ -520,3 +520,50 @@ TEST_CASE("invalid ELF stream", "[raw_bpf_code_gen][negative]")
         REQUIRE(ex.what() == std::string("can't process ELF file test"));
     }
 }
+
+TEST_CASE("LD_IMM64 two-slot validation rejects slot-2 jumps, invalid src, and non-zero slot-2 opcode",
+          "[raw_bpf_code_gen][negative]")
+{
+    // Jump targeting slot 2 of a 128-bit LD_IMM64 instruction must be rejected.
+    verify_invalid_opcode_sequence(
+        {
+            {EBPF_OP_JA, 0, 0, 1, 0},
+            {EBPF_OP_LDDW, 0, 0, 0, 1},
+            {0, 0, 0, 0, 2},
+            {EBPF_OP_EXIT, 0, 0, 0, 0},
+        },
+        "invalid jump target at offset 0");
+
+    // Unsupported LD_IMM64 src >= 3 must throw rather than silently dropping the instruction and label.
+    verify_invalid_opcode_sequence(
+        {
+            {EBPF_OP_JA, 0, 0, 0, 0},
+            {EBPF_OP_LDDW, 0, 3, 0, 0},
+            {0, 0, 0, 0, 0},
+            {EBPF_OP_EXIT, 0, 0, 0, 0},
+        },
+        "invalid operand at offset 1");
+
+    // Non-zero opcode (e.g., EBPF_OP_CALL = 0x85) in LD_IMM64 slot 2 must be rejected and not inject helpers.
+    verify_invalid_opcode_sequence(
+        {
+            {EBPF_OP_LDDW, 0, 0, 0, 1},
+            {EBPF_OP_CALL, 0, 0, 0, 1},
+            {EBPF_OP_EXIT, 0, 0, 0, 0},
+        },
+        "invalid operand at offset 0");
+
+    // Valid 2-slot LD_IMM64 continues to emit the 64-bit immediate without phantom helpers.
+    bpf_code_generator valid_code(
+        "test_valid_lddw",
+        {
+            {EBPF_OP_LDDW, BPF_REG_0, 0, 0, 1},
+            {0, 0, 0, 0, 2},
+            {EBPF_OP_EXIT, 0, 0, 0, 0},
+        });
+    std::ostringstream output;
+    valid_code.emit_c_code(output);
+    const std::string generated_code = output.str();
+    REQUIRE(generated_code.find("r0 = (uint64_t)8589934593;") != std::string::npos);
+    REQUIRE(valid_code.get_helper_ids("test_valid_lddw").empty());
+}
