@@ -121,18 +121,7 @@ invoke_ioctl(request_t& request, reply_t& reply = _empty_reply, _Inout_opt_ OVER
         reply_ptr = &reply;
     }
 
-    if (overlapped) {
-        handle = get_async_device_handle();
-    } else {
-        handle = get_sync_device_handle();
-        if (handle == ebpf_handle_invalid) {
-            return_value = GetLastError();
-            if (return_value == ERROR_SUCCESS) {
-                return_value = ERROR_INVALID_HANDLE;
-            }
-            goto Exit;
-        }
-    }
+    handle = overlapped ? get_async_device_handle() : get_sync_device_handle();
 
     if (handle == ebpf_handle_invalid) {
         return_value = ERROR_ACCESS_DENIED;

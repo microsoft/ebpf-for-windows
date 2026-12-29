@@ -1443,9 +1443,11 @@ _ebpf_core_protocol_update_pinning(
         break;
     case EBPF_PINNING_ACTION_UNPIN:
         if (request->handle == ebpf_handle_invalid) {
+            // The sentinel requests path-only unpin in the selected namespace, without object lookup.
             retval = ebpf_core_update_pinning(&context->namespace_id, request->handle, &path);
             break;
         }
+        // Object-aware unpin retains the object through deletion and requires its owner namespace to be selected.
         retval = EBPF_OBJECT_REFERENCE_BY_HANDLE(request->handle, EBPF_OBJECT_UNKNOWN, &object);
         if (retval != EBPF_SUCCESS) {
             goto Done;
@@ -1454,6 +1456,7 @@ _ebpf_core_protocol_update_pinning(
             retval = EBPF_INVALID_ARGUMENT;
             goto Done;
         }
+        // Match and delete under one table lock so a different object's pin at the same path is not removed.
         retval =
             ebpf_pinning_table_delete_if_matches(_ebpf_core_map_pinning_table, &context->namespace_id, &path, object);
         break;

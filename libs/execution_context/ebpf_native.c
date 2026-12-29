@@ -15,10 +15,6 @@
 #include "ebpf_protocol.h"
 #include "ebpf_tracelog.h"
 
-#if defined(EBPF_RUNTIME_TEST_INSTRUMENTATION)
-#include "user\ebpf_native_test.h"
-#endif
-
 #ifndef _KERNEL_MODE
 #include <intrin.h>
 #endif
@@ -97,11 +93,6 @@ typedef struct _ebpf_native_module
     bpf2c_version_t version;
     cxplat_utf8_string_t module_path;
     uint8_t module_hash[EBPF_SHA256_HASH_LENGTH]; // SHA256 hash of the module.
-#if defined(EBPF_RUNTIME_TEST_INSTRUMENTATION)
-    bool test_transient_override;
-    ebpf_native_module_state_t test_saved_state;
-    bool test_saved_detaching;
-#endif
 } ebpf_native_module_t;
 
 typedef struct _ebpf_native_module_instance
@@ -172,130 +163,6 @@ static HANDLE _ebpf_native_nmr_provider_handle = NULL;
 
 static ebpf_lock_t _ebpf_native_client_table_lock = {0};
 static _Guarded_by_(_ebpf_native_client_table_lock) ebpf_hash_table_t* _ebpf_native_client_table = NULL;
-
-#if defined(EBPF_RUNTIME_TEST_INSTRUMENTATION)
-static ebpf_native_test_callback_t _ebpf_native_test_callback;
-static void* _ebpf_native_test_context;
-
-void
-ebpf_native_test_set_callback(_In_opt_ ebpf_native_test_callback_t callback, _Inout_opt_ void* context)
-{
-    _ebpf_native_test_callback = callback;
-    _ebpf_native_test_context = context;
-}
-
-static bool
-_ebpf_native_test_invoke(
-    ebpf_native_test_point_t point,
-    _In_ const ebpf_native_module_instance_t* instance,
-    size_t index,
-    ebpf_handle_t handle,
-    _In_opt_ const char* name)
-{
-    if (_ebpf_native_test_callback == NULL) {
-        return false;
-    }
-    ebpf_native_test_event_t event = {
-        .module_id = instance->module->client_module_id,
-        .namespace_id = instance->namespace_id,
-        .index = index,
-        .handle = handle,
-        .name = name,
-    };
-    return _ebpf_native_test_callback(point, &event, _ebpf_native_test_context);
-}
-
-#define EBPF_NATIVE_TEST_INVOKE(point, instance, index, handle, name) \
-    _ebpf_native_test_invoke(point, instance, index, handle, name)
-
-_Requires_lock_held_(module->lock) static void _ebpf_native_test_restore_state_locked(
-    _Inout_ ebpf_native_module_t* module)
-{
-    if (module->test_transient_override) {
-        module->state = module->test_saved_state;
-        module->detaching = module->test_saved_detaching;
-        module->test_transient_override = false;
-    }
-}
-
-_Must_inspect_result_ ebpf_result_t
-ebpf_native_test_get_snapshot(_In_ const GUID* module_id, _Out_ ebpf_native_test_snapshot_t* snapshot)
-{
-    ebpf_native_module_t** found = NULL;
-    ebpf_lock_state_t table_state = ebpf_lock_lock(&_ebpf_native_client_table_lock);
-    ebpf_result_t result =
-        ebpf_hash_table_find(_ebpf_native_client_table, (const uint8_t*)module_id, (uint8_t**)&found);
-    if (result == EBPF_SUCCESS) {
-        ebpf_native_module_t* module = *found;
-        ebpf_lock_state_t state = ebpf_lock_lock(&module->lock);
-        *snapshot = (ebpf_native_test_snapshot_t){
-            .state = (ebpf_native_test_state_t)module->state,
-            .detaching = module->detaching,
-            .transient_override = module->test_transient_override,
-            .references = module->base.reference_count,
-        };
-        ebpf_lock_unlock(&module->lock, state);
-    } else if (result == EBPF_KEY_NOT_FOUND) {
-        result = EBPF_OBJECT_NOT_FOUND;
-    }
-    ebpf_lock_unlock(&_ebpf_native_client_table_lock, table_state);
-    return result;
-}
-
-_Must_inspect_result_ ebpf_result_t
-ebpf_native_test_override_state(_In_ const GUID* module_id, ebpf_native_test_transient_state_t override)
-{
-    if (override != EBPF_NATIVE_TEST_TRANSIENT_UNLOADING && override != EBPF_NATIVE_TEST_TRANSIENT_DETACHING) {
-        return EBPF_INVALID_ARGUMENT;
-    }
-    ebpf_native_module_t** found = NULL;
-    ebpf_lock_state_t table_state = ebpf_lock_lock(&_ebpf_native_client_table_lock);
-    ebpf_result_t result =
-        ebpf_hash_table_find(_ebpf_native_client_table, (const uint8_t*)module_id, (uint8_t**)&found);
-    if (result == EBPF_SUCCESS) {
-        ebpf_native_module_t* module = *found;
-        ebpf_lock_state_t state = ebpf_lock_lock(&module->lock);
-        if (module->state != MODULE_STATE_INITIALIZED || module->detaching || module->test_transient_override) {
-            result = EBPF_INVALID_STATE;
-        } else {
-            module->test_saved_state = module->state;
-            module->test_saved_detaching = module->detaching;
-            module->test_transient_override = true;
-            if (override == EBPF_NATIVE_TEST_TRANSIENT_UNLOADING) {
-                module->state = MODULE_STATE_UNLOADING;
-            } else {
-                module->detaching = true;
-            }
-        }
-        ebpf_lock_unlock(&module->lock, state);
-    } else if (result == EBPF_KEY_NOT_FOUND) {
-        result = EBPF_OBJECT_NOT_FOUND;
-    }
-    ebpf_lock_unlock(&_ebpf_native_client_table_lock, table_state);
-    return result;
-}
-
-_Must_inspect_result_ ebpf_result_t
-ebpf_native_test_restore_state(_In_ const GUID* module_id)
-{
-    ebpf_native_module_t** found = NULL;
-    ebpf_lock_state_t table_state = ebpf_lock_lock(&_ebpf_native_client_table_lock);
-    ebpf_result_t result =
-        ebpf_hash_table_find(_ebpf_native_client_table, (const uint8_t*)module_id, (uint8_t**)&found);
-    if (result == EBPF_SUCCESS) {
-        ebpf_native_module_t* module = *found;
-        ebpf_lock_state_t state = ebpf_lock_lock(&module->lock);
-        _ebpf_native_test_restore_state_locked(module);
-        ebpf_lock_unlock(&module->lock, state);
-    } else if (result == EBPF_KEY_NOT_FOUND) {
-        result = EBPF_OBJECT_NOT_FOUND;
-    }
-    ebpf_lock_unlock(&_ebpf_native_client_table_lock, table_state);
-    return result;
-}
-#else
-#define EBPF_NATIVE_TEST_INVOKE(point, instance, index, handle, name) false
-#endif
 
 static ebpf_lock_t _ebpf_native_authorized_module_table_lock = {0};
 static _Guarded_by_(_ebpf_native_authorized_module_table_lock)
@@ -1669,15 +1536,6 @@ _ebpf_native_set_initial_map_values(_Inout_ ebpf_native_module_instance_t* insta
             }
 
             uint32_t key = (uint32_t)j;
-            if (EBPF_NATIVE_TEST_INVOKE(
-                    EBPF_NATIVE_TEST_INITIAL_VALUE,
-                    instance,
-                    j,
-                    native_map_to_update->handle,
-                    native_map_to_update->entry.name)) {
-                result = EBPF_NO_MEMORY;
-                break;
-            }
             result = ebpf_core_update_map_with_handle(
                 native_map_to_update->handle,
                 (uint8_t*)&key,
@@ -1792,9 +1650,6 @@ _ebpf_native_create_maps(_Inout_ ebpf_native_module_instance_t* instance, _In_op
     if (result != EBPF_SUCCESS) {
         EBPF_RETURN_RESULT(result);
     }
-    if (EBPF_NATIVE_TEST_INVOKE(EBPF_NATIVE_TEST_MAP_ALLOCATION, instance, 0, ebpf_handle_invalid, NULL)) {
-        return EBPF_NO_MEMORY;
-    }
     instance->maps = (ebpf_native_map_t*)ebpf_allocate_with_tag(native_map_array_length, EBPF_POOL_TAG_NATIVE);
     if (instance->maps == NULL) {
         EBPF_RETURN_RESULT(EBPF_NO_MEMORY);
@@ -1861,11 +1716,6 @@ _ebpf_native_create_maps(_Inout_ ebpf_native_module_instance_t* instance, _In_op
                 break;
             }
             native_map->pinned = true;
-            if (EBPF_NATIVE_TEST_INVOKE(
-                    EBPF_NATIVE_TEST_MAP_PINNED, instance, count, native_map->handle, native_map->entry.name)) {
-                result = EBPF_NO_MEMORY;
-                break;
-            }
         }
     }
 
@@ -2242,9 +2092,6 @@ _ebpf_native_load_programs(_Inout_ ebpf_native_module_instance_t* instance)
     if (result != EBPF_SUCCESS) {
         return result;
     }
-    if (EBPF_NATIVE_TEST_INVOKE(EBPF_NATIVE_TEST_PROGRAM_ALLOCATION, instance, 0, ebpf_handle_invalid, NULL)) {
-        return EBPF_NO_MEMORY;
-    }
     instance->programs = (ebpf_native_program_t**)ebpf_allocate_with_tag(native_programs_length, EBPF_POOL_TAG_NATIVE);
     if (instance->programs == NULL) {
         return EBPF_NO_MEMORY;
@@ -2499,15 +2346,6 @@ _ebpf_native_load_programs(_Inout_ ebpf_native_module_instance_t* instance)
             goto Done;
         }
         native_program->loaded = true;
-        if (EBPF_NATIVE_TEST_INVOKE(
-                EBPF_NATIVE_TEST_PROGRAM_CREATED,
-                instance,
-                count,
-                native_program->handle,
-                native_program->program_entry.program_name)) {
-            result = EBPF_NO_MEMORY;
-            goto Done;
-        }
     }
 
 Done:
@@ -2723,9 +2561,6 @@ ebpf_native_load_programs(
                 "ebpf_native_load_programs: programs already loaded / loading",
                 module_id);
         }
-#if defined(EBPF_RUNTIME_TEST_INSTRUMENTATION)
-        _ebpf_native_test_restore_state_locked(module);
-#endif
         goto Done;
     }
 
@@ -2742,8 +2577,6 @@ ebpf_native_load_programs(
     // Release hash table lock.
     ebpf_lock_unlock(&_ebpf_native_client_table_lock, state);
     lock_acquired = false;
-
-    (void)EBPF_NATIVE_TEST_INVOKE(EBPF_NATIVE_TEST_LOADING_UNLOCKED, &instance, 0, ebpf_handle_invalid, NULL);
 
     // Create maps.
     result = _ebpf_native_create_maps(&instance, pin_root_path);

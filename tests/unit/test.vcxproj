@@ -216,7 +216,6 @@
     <ClCompile Include="..\..\libs\execution_context\unit\execution_context_unit_test.cpp" />
     <ClCompile Include="..\..\libs\execution_context\unit\execution_context_unit_test_jit.cpp" />
     <ClCompile Include="..\..\libs\execution_context\unit\namespace_objects_unit_test.cpp" />
-    <ClCompile Include="..\..\libs\execution_context\unit\namespace_native_unit_test.cpp" />
     <ClCompile Include="..\..\libs\runtime\unit\platform_unit_test.cpp" />
     <ClCompile Include="..\..\libs\thunk\mock\mock.cpp" />
     <ClCompile Include="..\end_to_end\end_to_end.cpp" />

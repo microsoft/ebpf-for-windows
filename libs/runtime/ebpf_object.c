@@ -9,30 +9,8 @@
 #include "ebpf_shared_framework.h"
 #include "ebpf_tracelog.h"
 
-#if defined(EBPF_RUNTIME_TEST_INSTRUMENTATION)
-#include "ebpf_object_test.h"
-#endif
-
 #ifndef _KERNEL_MODE
 #include <intrin.h>
-#endif
-
-#if defined(EBPF_RUNTIME_TEST_INSTRUMENTATION)
-static ebpf_object_test_callback_t _ebpf_object_test_callback;
-static void* _ebpf_object_test_context;
-
-void
-ebpf_object_test_set_callback(_In_opt_ ebpf_object_test_callback_t callback, _Inout_opt_ void* context)
-{
-    _ebpf_object_test_callback = callback;
-    _ebpf_object_test_context = context;
-}
-
-bool
-ebpf_object_test_invoke(ebpf_object_test_point_t point, _In_opt_ const ebpf_core_object_t* object)
-{
-    return _ebpf_object_test_callback != NULL && _ebpf_object_test_callback(point, object, _ebpf_object_test_context);
-}
 #endif
 
 static const uint32_t _ebpf_object_marker = 'eobj';
@@ -256,10 +234,6 @@ ebpf_object_initialize(
 
     ebpf_id_entry_t entry = {.type = object_type, .object = object};
 
-#if defined(EBPF_RUNTIME_TEST_INSTRUMENTATION)
-    (void)ebpf_object_test_invoke(EBPF_OBJECT_TEST_BEFORE_PUBLICATION, object);
-#endif
-
     // Use EBPF_HASH_TABLE_OPERATION_INSERT so that it fails if the key already exists.
     result = ebpf_hash_table_update(
         _ebpf_id_table, NULL, (const uint8_t*)&object->id, (const uint8_t*)&entry, EBPF_HASH_TABLE_OPERATION_INSERT);
@@ -326,10 +300,6 @@ _ebpf_object_try_acquire_reference(_Inout_ ebpf_base_object_t* object, uint32_t 
     if (object->marker != _ebpf_object_marker) {
         __fastfail(FAST_FAIL_INVALID_ARG);
     }
-
-#if defined(EBPF_RUNTIME_TEST_INSTRUMENTATION)
-    (void)ebpf_object_test_invoke(EBPF_OBJECT_TEST_BEFORE_TRY_REFERENCE, (ebpf_core_object_t*)object);
-#endif
 
     for (;;) {
         int64_t new_ref_count = object->reference_count;

@@ -1,6 +1,19 @@
 // Copyright (c) eBPF for Windows contributors
 // SPDX-License-Identifier: MIT
 
+// The pinning table stores pointers to ebpf_scoped_pinning_entry_t objects in an ebpf_hash_table_t, which is
+// designed to store fixed-size keys and values. Keys are pointers to cxplat_utf8_string_t descriptors of
+// variable-length byte sequences containing the namespace GUID followed by the visible pin path.
+// The descriptors contain pointers, so they are not directly comparable by key contents. To handle this case,
+// the hash table exposes an extract method that accepts a key and returns the data to compare or hash.
+// The hash table is initialized to use cxplat_utf8_string_t* as keys and ebpf_scoped_pinning_entry_t* as values.
+// Insertion - The key points to the descriptor embedded in the scoped entry, and the value points to that entry.
+// The scoped entry owns the GUID || path bytes; its public entry.path aliases only the visible path portion.
+// Find/Delete - The key points to a temporary cxplat_utf8_string_t describing the GUID || path to search for.
+// Find retrieves the stored scoped entry pointer. Comparison uses the key bytes, not pointer values.
+// Delete erases the hash table entry, but does not free the associated scoped entry. The pinning-table code
+// releases the pinned object's reference and frees the removed scoped entry separately.
+
 #define EBPF_FILE_ID EBPF_FILE_ID_PINNING_TABLE
 
 #include "ebpf_core_structs.h"
@@ -8,22 +21,6 @@
 #include "ebpf_object.h"
 #include "ebpf_pinning_table.h"
 #include "ebpf_tracelog.h"
-
-#if defined(EBPF_RUNTIME_TEST_INSTRUMENTATION)
-#include "ebpf_object_test.h"
-#define EBPF_PINNING_TEST_FAIL(point) ebpf_object_test_invoke(point, NULL)
-
-static void*
-_ebpf_pinning_test_allocate_hash(size_t size, uint32_t tag)
-{
-    if (EBPF_PINNING_TEST_FAIL(EBPF_OBJECT_TEST_PIN_HASH_ALLOCATION)) {
-        return NULL;
-    }
-    return ebpf_allocate_with_tag(size, tag);
-}
-#else
-#define EBPF_PINNING_TEST_FAIL(point) false
-#endif
 
 typedef struct _ebpf_pinning_table
 {
@@ -102,9 +99,6 @@ _Must_inspect_result_ ebpf_result_t
 ebpf_pinning_table_allocate(ebpf_pinning_table_t** pinning_table)
 {
     *pinning_table = NULL;
-    if (EBPF_PINNING_TEST_FAIL(EBPF_OBJECT_TEST_PIN_TABLE_ALLOCATION)) {
-        return EBPF_NO_MEMORY;
-    }
     *pinning_table = ebpf_allocate_with_tag(sizeof(ebpf_pinning_table_t), EBPF_POOL_TAG_PINNING);
     if (*pinning_table == NULL) {
         return EBPF_NO_MEMORY;
@@ -115,11 +109,7 @@ ebpf_pinning_table_allocate(ebpf_pinning_table_t** pinning_table)
         .key_size = sizeof(cxplat_utf8_string_t*),
         .value_size = sizeof(ebpf_scoped_pinning_entry_t*),
         .extract_function = _ebpf_pinning_table_extract,
-#if defined(EBPF_RUNTIME_TEST_INSTRUMENTATION)
-        .allocate = _ebpf_pinning_test_allocate_hash,
-#else
         .allocate = ebpf_allocate_with_tag,
-#endif
         .allocation_tag = EBPF_POOL_TAG_PINNING,
         .free = ebpf_free,
     };
@@ -177,9 +167,6 @@ ebpf_pinning_table_insert(
     result = ebpf_safe_size_t_add(EBPF_OFFSET_OF(ebpf_scoped_pinning_entry_t, key_bytes), key.length, &allocation_size);
     if (result != EBPF_SUCCESS) {
         return result;
-    }
-    if (EBPF_PINNING_TEST_FAIL(EBPF_OBJECT_TEST_PIN_ENTRY_ALLOCATION)) {
-        return EBPF_NO_MEMORY;
     }
     ebpf_scoped_pinning_entry_t* entry = ebpf_allocate_with_tag(allocation_size, EBPF_POOL_TAG_PINNING);
     if (entry == NULL) {
@@ -354,10 +341,6 @@ ebpf_pinning_table_enumerate_entries(
     if (result != EBPF_SUCCESS) {
         goto Done;
     }
-    if (EBPF_PINNING_TEST_FAIL(EBPF_OBJECT_TEST_PIN_SNAPSHOT_ALLOCATION)) {
-        result = EBPF_NO_MEMORY;
-        goto Done;
-    }
     entries = ebpf_allocate_with_tag(allocation_size, EBPF_POOL_TAG_PINNING);
     if (entries == NULL) {
         result = EBPF_NO_MEMORY;
@@ -379,9 +362,7 @@ ebpf_pinning_table_enumerate_entries(
         if (!_ebpf_pinning_table_match(&filter, (const uint8_t*)&key, (const uint8_t*)entry)) {
             continue;
         }
-        result = EBPF_PINNING_TEST_FAIL(EBPF_OBJECT_TEST_PIN_SNAPSHOT_PATH_ALLOCATION)
-                     ? EBPF_NO_MEMORY
-                     : ebpf_duplicate_utf8_string(&entries[copied_count].path, &(*entry)->entry.path);
+        result = ebpf_duplicate_utf8_string(&entries[copied_count].path, &(*entry)->entry.path);
         if (result != EBPF_SUCCESS) {
             goto Done;
         }

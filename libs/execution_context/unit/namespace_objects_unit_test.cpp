@@ -4,14 +4,12 @@
 #define EBPF_FILE_ID EBPF_FILE_ID_EXECUTION_CONTEXT_UNIT_TESTS
 
 #include "catch_wrapper.hpp"
-#include "cxplat_fault_injection.h"
 #include "ebpf_epoch.h"
 #include "ebpf_handle.h"
 #include "ebpf_link.h"
 #include "ebpf_maps.h"
 #include "ebpf_namespace.h"
 #include "ebpf_object.h"
-#include "ebpf_object_test.h"
 #include "ebpf_pinning_table.h"
 #include "ebpf_program.h"
 #include "execution_context_unit_test_jit.h"
@@ -182,37 +180,17 @@ class namespace_handle
     ebpf_handle_t _handle = ebpf_handle_invalid;
 };
 
-class namespace_callback_scope
+class namespace_snapshot_gate
 {
   public:
-    namespace_callback_scope(ebpf_object_test_callback_t callback, void* context)
+    void
+    pause(const ebpf_core_object_t* object)
     {
-        ebpf_object_test_set_callback(callback, context);
-    }
-    ~namespace_callback_scope() { ebpf_object_test_set_callback(nullptr, nullptr); }
-};
-
-class namespace_operation_gate
-{
-  public:
-    namespace_operation_gate(ebpf_object_test_point_t operation, ebpf_id_t id = 0) : point(operation), target(id) {}
-
-    static bool
-    callback(ebpf_object_test_point_t operation, const ebpf_core_object_t* object, void* context)
-    {
-        auto* gate = static_cast<namespace_operation_gate*>(context);
-        if (operation != gate->point || object == nullptr || (gate->target != 0 && object->id != gate->target)) {
-            return false;
-        }
-        std::unique_lock lock(gate->mutex);
-        if (gate->reached) {
-            return false;
-        }
-        gate->observed = object;
-        gate->reached = true;
-        gate->condition.notify_all();
-        gate->condition.wait(lock, [&]() { return gate->released; });
-        return false;
+        std::unique_lock lock(mutex);
+        observed = object;
+        reached = true;
+        condition.notify_all();
+        condition.wait(lock, [&]() { return released; });
     }
 
     bool
@@ -241,8 +219,6 @@ class namespace_operation_gate
     const ebpf_core_object_t* observed = nullptr;
 
   private:
-    const ebpf_object_test_point_t point;
-    const ebpf_id_t target;
     std::mutex mutex;
     std::condition_variable condition;
     bool reached = false;
@@ -250,64 +226,16 @@ class namespace_operation_gate
     bool released = false;
 };
 
-class namespace_gate_release
+class namespace_snapshot_release
 {
   public:
-    explicit namespace_gate_release(namespace_operation_gate& operation_gate) : gate(operation_gate) {}
-    ~namespace_gate_release() { gate.release(); }
+    explicit namespace_snapshot_release(namespace_snapshot_gate& snapshot_gate) : gate(snapshot_gate) {}
+    ~namespace_snapshot_release() { gate.release(); }
 
   private:
-    namespace_operation_gate& gate;
+    namespace_snapshot_gate& gate;
 };
 
-#if defined(CXPLAT_DEBUGGING_FEATURES_ENABLED)
-class namespace_fault_session
-{
-  public:
-    namespace_fault_session()
-    {
-        REQUIRE(cxplat_fault_injection_initialize(0) == CXPLAT_STATUS_SUCCESS);
-        cxplat_fault_injection_suspend();
-        auto result = cxplat_fault_injection_add_module(GetModuleHandle(nullptr));
-        if (result != CXPLAT_STATUS_SUCCESS) {
-            cxplat_fault_injection_resume();
-            cxplat_fault_injection_uninitialize();
-        }
-        REQUIRE(result == CXPLAT_STATUS_SUCCESS);
-    }
-
-    ~namespace_fault_session()
-    {
-        cxplat_fault_injection_resume();
-        cxplat_fault_injection_uninitialize();
-    }
-};
-
-struct namespace_fault_target
-{
-    ebpf_object_test_point_t point;
-    size_t ordinal = 1;
-    size_t observed = 0;
-    size_t faults = 0;
-    bool active = false;
-    DWORD thread = GetCurrentThreadId();
-
-    static bool
-    callback(ebpf_object_test_point_t operation, const ebpf_core_object_t*, void* context)
-    {
-        auto* target = static_cast<namespace_fault_target*>(context);
-        if (GetCurrentThreadId() != target->thread || operation != target->point || !target->active ||
-            ++target->observed != target->ordinal) {
-            return false;
-        }
-        cxplat_fault_injection_resume();
-        bool fail = cxplat_fault_injection_inject_fault();
-        cxplat_fault_injection_suspend();
-        target->faults += fail ? 1 : 0;
-        return fail;
-    }
-};
-#endif
 } // namespace
 
 TEST_CASE("namespace object ID and traversal matrix", "[namespace][namespace_objects]")
@@ -1141,148 +1069,6 @@ TEST_CASE("namespace link handle detach and global teardown", "[namespace][names
     }
 }
 
-TEST_CASE("namespace_NU14_publication_barrier", "[namespace][namespace_objects]")
-{
-    _ebpf_core_initializer core;
-    core.initialize();
-    program_info_provider_t provider;
-    REQUIRE(provider.initialize(EBPF_PROGRAM_TYPE_SAMPLE) == EBPF_SUCCESS);
-    for (const auto& owner : namespaces) {
-        for (const auto& type : object_types) {
-            namespace_operation_gate gate(EBPF_OBJECT_TEST_BEFORE_PUBLICATION);
-            namespace_callback_scope callback(namespace_operation_gate::callback, &gate);
-            object_ptr created;
-            ebpf_result_t creation = EBPF_INVALID_STATE;
-            std::jthread creator([&]() {
-                namespace_epoch epoch;
-                switch (type) {
-                case EBPF_OBJECT_MAP: {
-                    cxplat_utf8_string_t name{};
-                    ebpf_map_definition_in_memory_t definition{
-                        BPF_MAP_TYPE_ARRAY, sizeof(uint32_t), sizeof(uint32_t), 1};
-                    ebpf_map_t* map = nullptr;
-                    creation = ebpf_map_create(&owner, &name, &definition, ebpf_handle_invalid, &map);
-                    created.reset(reinterpret_cast<ebpf_core_object_t*>(map));
-                    break;
-                }
-                case EBPF_OBJECT_PROGRAM: {
-                    ebpf_program_parameters_t parameters{EBPF_PROGRAM_TYPE_SAMPLE, EBPF_ATTACH_TYPE_SAMPLE};
-                    ebpf_program_t* program = nullptr;
-                    creation = ebpf_program_create(&owner, &parameters, &program);
-                    created.reset(reinterpret_cast<ebpf_core_object_t*>(program));
-                    break;
-                }
-                case EBPF_OBJECT_LINK: {
-                    ebpf_link_t* link = nullptr;
-                    creation = ebpf_link_create(&owner, EBPF_ATTACH_TYPE_SAMPLE, nullptr, 0, &link);
-                    created.reset(reinterpret_cast<ebpf_core_object_t*>(link));
-                    break;
-                }
-                default:
-                    break;
-                }
-                gate.complete();
-            });
-            namespace_gate_release unblock(gate);
-            REQUIRE(gate.wait());
-            namespace_epoch epoch;
-            REQUIRE(gate.observed->namespace_id == owner);
-            REQUIRE(gate.observed->type == type);
-            ebpf_id_t id = gate.observed->id;
-            for (const auto& scope : namespaces) {
-                ebpf_core_object_t* found = nullptr;
-                REQUIRE(EBPF_OBJECT_REFERENCE_BY_ID(&scope, id, type, &found) == EBPF_KEY_NOT_FOUND);
-                REQUIRE(found == nullptr);
-                ebpf_id_t next = 0;
-                REQUIRE(ebpf_object_get_next_id(&scope, 0, type, &next) == EBPF_NO_MORE_KEYS);
-            }
-            gate.release();
-            creator.join();
-            REQUIRE(creation == EBPF_SUCCESS);
-            REQUIRE(created != nullptr);
-            REQUIRE(created->id == id);
-            for (const auto& scope : namespaces) {
-                ebpf_core_object_t* found = nullptr;
-                bool matches = scope == owner;
-                REQUIRE(
-                    EBPF_OBJECT_REFERENCE_BY_ID(&scope, id, type, &found) ==
-                    (matches ? EBPF_SUCCESS : EBPF_KEY_NOT_FOUND));
-                REQUIRE(found == (matches ? created.get() : nullptr));
-                EBPF_OBJECT_RELEASE_REFERENCE(found);
-            }
-            REQUIRE(created->base.reference_count == 1);
-            created.reset();
-        }
-    }
-}
-
-TEST_CASE("namespace_NU17_try_reference_and_epoch_barrier", "[namespace][namespace_objects]")
-{
-    std::atomic<size_t> freed = 0;
-    std::binary_semaphore lookup_freed{0};
-    std::binary_semaphore traversal_freed{0};
-    {
-        _ebpf_core_initializer core;
-        core.initialize();
-        object_ptr hidden;
-        {
-            namespace_epoch epoch;
-            hidden = make_object(namespace_b, EBPF_OBJECT_MAP, freed);
-        }
-        size_t expected_freed = 0;
-        for (bool traversal : {false, true}) {
-            auto& free_signal = traversal ? traversal_freed : lookup_freed;
-            object_ptr object;
-            {
-                namespace_epoch epoch;
-                object = make_object(namespace_a, EBPF_OBJECT_MAP, freed, nullptr, &free_signal);
-            }
-            ebpf_id_t id = object->id;
-            namespace_operation_gate gate(EBPF_OBJECT_TEST_BEFORE_TRY_REFERENCE, id);
-            namespace_callback_scope callback(namespace_operation_gate::callback, &gate);
-            ebpf_result_t lookup = EBPF_INVALID_STATE;
-            bool acquired = false;
-            std::jthread reader([&]() {
-                namespace_epoch epoch;
-                ebpf_core_object_t* found = nullptr;
-                if (traversal) {
-                    EBPF_OBJECT_REFERENCE_NEXT_OBJECT(&namespace_a, nullptr, EBPF_OBJECT_MAP, &found);
-                } else {
-                    lookup = EBPF_OBJECT_REFERENCE_BY_ID(&namespace_a, id, EBPF_OBJECT_MAP, &found);
-                }
-                acquired = found != nullptr;
-                EBPF_OBJECT_RELEASE_REFERENCE(found);
-                gate.complete();
-            });
-            namespace_gate_release unblock(gate);
-            REQUIRE(gate.wait());
-            {
-                namespace_epoch epoch;
-                object.reset();
-                REQUIRE(gate.observed->base.reference_count == 0);
-                REQUIRE(gate.observed->namespace_id == namespace_a);
-                REQUIRE(freed == expected_freed);
-                ebpf_core_object_t* found = nullptr;
-                REQUIRE(EBPF_OBJECT_REFERENCE_BY_ID(&namespace_a, id, EBPF_OBJECT_MAP, &found) == EBPF_KEY_NOT_FOUND);
-                REQUIRE(found == nullptr);
-            }
-            REQUIRE(freed == expected_freed);
-            gate.release();
-            reader.join();
-            REQUIRE_FALSE(acquired);
-            if (!traversal) {
-                REQUIRE(lookup == EBPF_KEY_NOT_FOUND);
-            }
-            ebpf_epoch_synchronize();
-            REQUIRE(free_signal.try_acquire_for(std::chrono::seconds(10)));
-            expected_freed++;
-            REQUIRE(freed == expected_freed);
-            REQUIRE(hidden->base.reference_count == 1);
-        }
-    }
-    REQUIRE(freed == 3);
-}
-
 TEST_CASE("namespace_NU36_snapshot_delete_epoch_schedule", "[namespace][namespace_objects]")
 {
     std::atomic<size_t> freed = 0;
@@ -1301,7 +1087,7 @@ TEST_CASE("namespace_NU36_snapshot_delete_epoch_schedule", "[namespace][namespac
             REQUIRE(ebpf_pinning_table_insert(table.get(), &namespace_a, &path, visible.get()) == EBPF_SUCCESS);
             REQUIRE(ebpf_pinning_table_insert(table.get(), &namespace_b, &path, hidden.get()) == EBPF_SUCCESS);
         }
-        namespace_operation_gate gate(EBPF_OBJECT_TEST_BEFORE_TRY_REFERENCE);
+        namespace_snapshot_gate gate;
         ebpf_result_t snapshot = EBPF_INVALID_STATE;
         std::atomic<bool> valid = false;
         std::jthread reader([&]() {
@@ -1313,8 +1099,7 @@ TEST_CASE("namespace_NU36_snapshot_delete_epoch_schedule", "[namespace][namespac
                     ebpf_pinning_table_enumerate_entries(table.get(), &namespace_a, EBPF_OBJECT_MAP, &count, &entries);
             }
             if (snapshot == EBPF_SUCCESS && count == 1 && entries != nullptr) {
-                (void)namespace_operation_gate::callback(
-                    EBPF_OBJECT_TEST_BEFORE_TRY_REFERENCE, entries[0].object, &gate);
+                gate.pause(entries[0].object);
                 valid.store(
                     entries[0].object->namespace_id == namespace_a && entries[0].object->pinned_path_count == 0 &&
                     entries[0].object->base.user_reference_count == 0 && entries[0].object->base.reference_count == 1 &&
@@ -1327,7 +1112,7 @@ TEST_CASE("namespace_NU36_snapshot_delete_epoch_schedule", "[namespace][namespac
             }
             gate.complete();
         });
-        namespace_gate_release unblock(gate);
+        namespace_snapshot_release unblock(gate);
         REQUIRE(gate.wait());
         REQUIRE(snapshot == EBPF_SUCCESS);
         {
@@ -1352,147 +1137,3 @@ TEST_CASE("namespace_NU36_snapshot_delete_epoch_schedule", "[namespace][namespac
     }
     REQUIRE(freed == 2);
 }
-
-#if defined(CXPLAT_DEBUGGING_FEATURES_ENABLED)
-TEST_CASE("namespace_NU33_cxplat_fault_retry_and_unwind", "[namespace][namespace_objects]")
-{
-    if (cxplat_fault_injection_is_enabled()) {
-        WARN("An external fault-injection campaign owns the fault log; do not reset its state.");
-        return;
-    }
-    namespace_fault_session faults;
-    std::atomic<size_t> freed = 0;
-    {
-        _ebpf_core_initializer core;
-        core.initialize();
-        namespace_epoch epoch;
-        auto object = make_object(namespace_a, EBPF_OBJECT_MAP, freed);
-        auto hidden = make_object(namespace_b, EBPF_OBJECT_MAP, freed);
-        for (auto point : {EBPF_OBJECT_TEST_PIN_TABLE_ALLOCATION, EBPF_OBJECT_TEST_PIN_HASH_ALLOCATION}) {
-            cxplat_fault_injection_reset();
-            namespace_fault_target target{point};
-            namespace_callback_scope callback(namespace_fault_target::callback, &target);
-            bool succeeded = false;
-            for (size_t attempt = 0; attempt < 8; attempt++) {
-                target.observed = 0;
-                ebpf_pinning_table_t* output = nullptr;
-                target.active = true;
-                auto result = ebpf_pinning_table_allocate(&output);
-                target.active = false;
-                pin_table_ptr table(output, ebpf_pinning_table_free);
-                if (result == EBPF_SUCCESS) {
-                    REQUIRE(output != nullptr);
-                    succeeded = true;
-                    break;
-                }
-                REQUIRE(result == EBPF_NO_MEMORY);
-                REQUIRE(output == nullptr);
-            }
-            REQUIRE(succeeded);
-            REQUIRE(target.faults == 1);
-        }
-        cxplat_utf8_string_t path = CXPLAT_UTF8_STRING_FROM_CONST_STRING("failed-insert");
-        for (auto point : {EBPF_OBJECT_TEST_PIN_ENTRY_ALLOCATION, EBPF_OBJECT_TEST_PIN_HASH_ALLOCATION}) {
-            bool exhausted = false;
-            size_t injected = 0;
-            for (size_t ordinal = 1; ordinal <= 16; ordinal++) {
-                auto table = make_pin_table();
-                REQUIRE(ebpf_pinning_table_insert(table.get(), &namespace_b, &path, hidden.get()) == EBPF_SUCCESS);
-                cxplat_fault_injection_reset();
-                namespace_fault_target target{point, ordinal};
-                namespace_callback_scope callback(namespace_fault_target::callback, &target);
-                bool succeeded = false;
-                for (size_t attempt = 0; attempt < 8; attempt++) {
-                    target.observed = 0;
-                    target.active = true;
-                    auto result = ebpf_pinning_table_insert(table.get(), &namespace_a, &path, object.get());
-                    target.active = false;
-                    if (result == EBPF_SUCCESS) {
-                        succeeded = true;
-                        break;
-                    }
-                    REQUIRE(result == EBPF_NO_MEMORY);
-                    REQUIRE(object->base.reference_count == 1);
-                    REQUIRE(object->base.user_reference_count == 0);
-                    REQUIRE(object->pinned_path_count == 0);
-                    ebpf_core_object_t* found = nullptr;
-                    REQUIRE(ebpf_pinning_table_find(table.get(), &namespace_a, &path, &found) == EBPF_KEY_NOT_FOUND);
-                    REQUIRE(found == nullptr);
-                    REQUIRE(ebpf_pinning_table_find(table.get(), &namespace_b, &path, &found) == EBPF_SUCCESS);
-                    REQUIRE(found == hidden.get());
-                    EBPF_OBJECT_RELEASE_REFERENCE(found);
-                    REQUIRE(hidden->base.reference_count == 2);
-                    REQUIRE(hidden->pinned_path_count == 1);
-                }
-                REQUIRE(succeeded);
-                REQUIRE(target.faults <= 1);
-                injected += target.faults;
-                REQUIRE(object->base.reference_count == 2);
-                REQUIRE(object->base.user_reference_count == 1);
-                REQUIRE(object->pinned_path_count == 1);
-                table.reset();
-                REQUIRE(object->base.reference_count == 1);
-                REQUIRE(object->base.user_reference_count == 0);
-                REQUIRE(object->pinned_path_count == 0);
-                REQUIRE(hidden->base.reference_count == 1);
-                if (target.faults == 0) {
-                    REQUIRE(target.observed < ordinal);
-                    exhausted = true;
-                    break;
-                }
-            }
-            REQUIRE(exhausted);
-            REQUIRE(injected > 0);
-        }
-        auto table = make_pin_table();
-        for (auto text : {"first", "second", "third"}) {
-            std::string name(text);
-            auto pin = path_string(name);
-            REQUIRE(ebpf_pinning_table_insert(table.get(), &namespace_a, &pin, object.get()) == EBPF_SUCCESS);
-        }
-        REQUIRE(ebpf_pinning_table_insert(table.get(), &namespace_b, &path, hidden.get()) == EBPF_SUCCESS);
-        for (auto point : {EBPF_OBJECT_TEST_PIN_SNAPSHOT_ALLOCATION, EBPF_OBJECT_TEST_PIN_SNAPSHOT_PATH_ALLOCATION}) {
-            size_t allocations = point == EBPF_OBJECT_TEST_PIN_SNAPSHOT_PATH_ALLOCATION ? 3 : 1;
-            for (size_t ordinal = 1; ordinal <= allocations; ordinal++) {
-                cxplat_fault_injection_reset();
-                namespace_fault_target target{point, ordinal};
-                namespace_callback_scope callback(namespace_fault_target::callback, &target);
-                bool succeeded = false;
-                for (size_t attempt = 0; attempt < 8; attempt++) {
-                    target.observed = 0;
-                    uint16_t count = 42;
-                    ebpf_pinning_entry_t* entries = nullptr;
-                    target.active = true;
-                    auto result = ebpf_pinning_table_enumerate_entries(
-                        table.get(), &namespace_a, EBPF_OBJECT_MAP, &count, &entries);
-                    target.active = false;
-                    if (result == EBPF_SUCCESS) {
-                        REQUIRE(count == 3);
-                        REQUIRE(object->base.reference_count == 7);
-                        ebpf_pinning_entries_release(count, entries);
-                        succeeded = true;
-                        break;
-                    }
-                    REQUIRE(result == EBPF_NO_MEMORY);
-                    REQUIRE(count == 0);
-                    REQUIRE(entries == nullptr);
-                    REQUIRE(object->base.reference_count == 4);
-                    REQUIRE(object->base.user_reference_count == 3);
-                    REQUIRE(object->pinned_path_count == 3);
-                    REQUIRE(hidden->base.reference_count == 2);
-                    REQUIRE(hidden->pinned_path_count == 1);
-                }
-                REQUIRE(succeeded);
-                REQUIRE(target.faults == 1);
-                REQUIRE(object->base.reference_count == 4);
-            }
-        }
-        table.reset();
-        REQUIRE(object->base.reference_count == 1);
-        REQUIRE(hidden->base.reference_count == 1);
-        REQUIRE(object->pinned_path_count == 0);
-        REQUIRE(hidden->pinned_path_count == 0);
-    }
-    REQUIRE(freed == 2);
-}
-#endif

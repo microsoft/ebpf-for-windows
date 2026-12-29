@@ -260,9 +260,6 @@ ebpf_link_create(
 {
     EBPF_LOG_ENTRY();
     *link = NULL;
-    if (namespace_id == NULL) {
-        EBPF_RETURN_RESULT(EBPF_INVALID_ARGUMENT);
-    }
     ebpf_result_t retval;
     bool lock_held = false;
     ebpf_link_t* local_link = NULL;
