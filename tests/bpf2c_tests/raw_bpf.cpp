@@ -520,3 +520,59 @@ TEST_CASE("invalid ELF stream", "[raw_bpf_code_gen][negative]")
         REQUIRE(ex.what() == std::string("can't process ELF file test"));
     }
 }
+
+TEST_CASE("ATOMIC rejects B/H widths and ST immediate class", "[raw_bpf_code_gen][negative]")
+{
+    // 8-bit STX ATOMIC (0xd3) must be rejected instead of emitting an empty `(*)` cast.
+    verify_invalid_opcode_sequence(
+        {
+            {EBPF_OP_STDW, BPF_REG_10, 0, -8, 1},
+            {EBPF_OP_MOV64_IMM, BPF_REG_2, 0, 0, 3},
+            {(EBPF_CLS_STX | EBPF_MODE_ATOMIC | EBPF_SIZE_B), BPF_REG_10, BPF_REG_2, -8, 0},
+            {EBPF_OP_MOV64_IMM, BPF_REG_0, 0, 0, 0},
+            {EBPF_OP_EXIT, 0, 0, 0, 0},
+        },
+        "invalid operand at offset 2");
+
+    // 16-bit STX ATOMIC (0xcb) must also be rejected.
+    verify_invalid_opcode_sequence(
+        {
+            {EBPF_OP_STDW, BPF_REG_10, 0, -8, 1},
+            {EBPF_OP_MOV64_IMM, BPF_REG_2, 0, 0, 3},
+            {(EBPF_CLS_STX | EBPF_MODE_ATOMIC | EBPF_SIZE_H), BPF_REG_10, BPF_REG_2, -8, 0},
+            {EBPF_OP_MOV64_IMM, BPF_REG_0, 0, 0, 0},
+            {EBPF_OP_EXIT, 0, 0, 0, 0},
+        },
+        "invalid operand at offset 2");
+
+    // ST (immediate) with EBPF_MODE_ATOMIC (0xc2) must be rejected instead of emitting `IMMEDIATE(...) =`.
+    verify_invalid_opcode_sequence(
+        {
+            {EBPF_OP_STDW, BPF_REG_10, 0, -8, 1},
+            {(EBPF_CLS_ST | EBPF_MODE_ATOMIC | EBPF_SIZE_W), BPF_REG_10, BPF_REG_2, -8, EBPF_ATOMIC_OP_FETCH},
+            {EBPF_OP_MOV64_IMM, BPF_REG_0, 0, 0, 0},
+            {EBPF_OP_EXIT, 0, 0, 0, 0},
+        },
+        "invalid operand at offset 1");
+}
+
+TEST_CASE("ATOMIC_CMPXCHG declares r0 in subprograms without EXIT", "[raw_bpf_code_gen]")
+{
+    const std::vector<ebpf_inst> instructions = {
+        {EBPF_OP_CALL, 0, 1, 0, 1},
+        {EBPF_OP_EXIT, 0, 0, 0, 0},
+        {EBPF_OP_ATOMIC_STORE, BPF_REG_10, BPF_REG_1, -8, EBPF_ATOMIC_OP_CMPXCHG},
+        {EBPF_OP_JA, BPF_REG_1, 0, -1, 0},
+    };
+
+    bpf_code_generator code("test_cmpxchg_subprog", instructions);
+    std::ostringstream output;
+    code.emit_c_code(output);
+    const std::string generated_code = output.str();
+
+    const size_t subprog_pos = generated_code.find("local_subprogram2(");
+    REQUIRE(subprog_pos != std::string::npos);
+    const std::string subprog_code = generated_code.substr(subprog_pos);
+    REQUIRE(subprog_code.find("register uint64_t r0 = 0;") != std::string::npos);
+    REQUIRE(subprog_code.find("InterlockedCompareExchange64") != std::string::npos);
+}

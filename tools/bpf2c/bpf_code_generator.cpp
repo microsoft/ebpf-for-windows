@@ -1811,6 +1811,9 @@ bpf_code_generator::bpf_code_generator_program::encode_instructions(
             raw_source = source;
             source = "(" + size_type + ")" + source;
             if ((inst.opcode & INST_MODE_MASK) == EBPF_MODE_ATOMIC) {
+                if ((inst.opcode & INST_CLS_MASK) != INST_CLS_STX || lock_type.empty()) {
+                    throw bpf_code_generator_exception("invalid operand", output.instruction_offset);
+                }
                 auto line = std::string("");
                 switch (inst.imm) {
                 case EBPF_ATOMIC_ADD:
@@ -1864,17 +1867,20 @@ bpf_code_generator::bpf_code_generator_program::encode_instructions(
                         offset,
                         source);
                     break;
-                case EBPF_ATOMIC_CMPXCHG:
+                case EBPF_ATOMIC_CMPXCHG: {
                     is_complex = true;
+                    std::string r0_name = get_register_name(0);
                     line = std::format(
-                        "r0 = ({})InterlockedCompareExchange{}(({}*)(uintptr_t)({} + {}), {}, r0);",
+                        "{} = ({})InterlockedCompareExchange{}(({}*)(uintptr_t)({} + {}), {}, {});",
+                        r0_name,
                         size_type,
                         size_64_or_blank,
                         lock_type,
                         destination,
                         offset,
-                        source);
-                    break;
+                        source,
+                        r0_name);
+                } break;
                 default:
                     throw bpf_code_generator_exception("invalid atomic operation", inst.imm);
                 }
