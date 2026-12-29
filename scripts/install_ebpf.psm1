@@ -345,6 +345,17 @@ function Install-eBPFComponents
     $userpath = [system.environment]::getenvironmentvariable("path", [system.environmentvariabletarget]::user)
     $env:path = $machinepath + ";" + $userpath
 
+    # Populate the test user's core metadata before sample metadata creates an HKCU store that shadows HKLM.
+    $programInfoExporter = Join-Path $env:ProgramFiles "ebpf-for-windows\export_program_info.exe"
+    if (-not (Test-Path -Path $programInfoExporter -PathType Leaf)) {
+        throw ("Core program information exporter not found: '$programInfoExporter'.")
+    }
+    Write-Log("Running '$programInfoExporter' as the test user...")
+    & $programInfoExporter 2>&1 | Write-Log
+    if ($LASTEXITCODE -ne 0) {
+        throw ("Failed to run '$programInfoExporter' (exit code $LASTEXITCODE).")
+    }
+
     # Export program info for the sample driver.
     Write-Log("Running 'export_program_info_sample.exe'...")
     if (Test-Path -Path "export_program_info_sample.exe") {
