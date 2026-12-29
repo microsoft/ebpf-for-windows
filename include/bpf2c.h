@@ -35,29 +35,185 @@ extern "C"
 #define OFFSET(X) (int16_t)(X)
 #define POINTER(X) (uint64_t)(X)
 
-#define READ_ONCE_64(destination, source, offset) \
-    destination = (uint64_t)ReadNoFence64((volatile const long long*)(source + offset))
-#define READ_ONCE_32(destination, source, offset) \
-    destination = (uint32_t)ReadNoFence((volatile const long*)(source + offset))
-#define READ_ONCE_16(destination, source, offset) \
-    destination = (uint16_t)ReadNoFence16((volatile const short*)(source + offset))
+#if defined(_MSC_VER) && !defined(__GNUC__) && !defined(__clang__)
+#define _BPF2C_MACRO_END \
+    __pragma(warning(push)) __pragma(warning(disable : 4127)) while (0) __pragma(warning(pop))
+#else
+#define _BPF2C_MACRO_END while (0)
+#endif
+
+static inline uint16_t
+_bpf2c_read_unaligned_16(const void* source)
+{
+    uint16_t value = 0;
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_memcpy(&value, source, sizeof(value));
+#else
+    const volatile uint8_t* bytes = (const volatile uint8_t*)source;
+    uint8_t* out = (uint8_t*)&value;
+    size_t i;
+    for (i = 0; i < sizeof(value); i++) {
+        out[i] = bytes[i];
+    }
+#endif
+    return value;
+}
+
+static inline uint32_t
+_bpf2c_read_unaligned_32(const void* source)
+{
+    uint32_t value = 0;
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_memcpy(&value, source, sizeof(value));
+#else
+    const volatile uint8_t* bytes = (const volatile uint8_t*)source;
+    uint8_t* out = (uint8_t*)&value;
+    size_t i;
+    for (i = 0; i < sizeof(value); i++) {
+        out[i] = bytes[i];
+    }
+#endif
+    return value;
+}
+
+static inline uint64_t
+_bpf2c_read_unaligned_64(const void* source)
+{
+    uint64_t value = 0;
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_memcpy(&value, source, sizeof(value));
+#else
+    const volatile uint8_t* bytes = (const volatile uint8_t*)source;
+    uint8_t* out = (uint8_t*)&value;
+    size_t i;
+    for (i = 0; i < sizeof(value); i++) {
+        out[i] = bytes[i];
+    }
+#endif
+    return value;
+}
+
+static inline void
+_bpf2c_write_unaligned_16(void* destination, uint16_t value)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_memcpy(destination, &value, sizeof(value));
+#else
+    volatile uint8_t* out = (volatile uint8_t*)destination;
+    const uint8_t* bytes = (const uint8_t*)&value;
+    size_t i;
+    for (i = 0; i < sizeof(value); i++) {
+        out[i] = bytes[i];
+    }
+#endif
+}
+
+static inline void
+_bpf2c_write_unaligned_32(void* destination, uint32_t value)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_memcpy(destination, &value, sizeof(value));
+#else
+    volatile uint8_t* out = (volatile uint8_t*)destination;
+    const uint8_t* bytes = (const uint8_t*)&value;
+    size_t i;
+    for (i = 0; i < sizeof(value); i++) {
+        out[i] = bytes[i];
+    }
+#endif
+}
+
+static inline void
+_bpf2c_write_unaligned_64(void* destination, uint64_t value)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_memcpy(destination, &value, sizeof(value));
+#else
+    volatile uint8_t* out = (volatile uint8_t*)destination;
+    const uint8_t* bytes = (const uint8_t*)&value;
+    size_t i;
+    for (i = 0; i < sizeof(value); i++) {
+        out[i] = bytes[i];
+    }
+#endif
+}
+
+#define READ_ONCE_64(destination, source, offset)                                                  \
+    do {                                                                                           \
+        uintptr_t _bpf2c_addr = (uintptr_t)((source) + (offset));                                  \
+        (destination) = ((_bpf2c_addr & (sizeof(uint64_t) - 1U)) == 0U)                            \
+                            ? (uint64_t)ReadNoFence64((volatile const long long*)_bpf2c_addr)      \
+                            : _bpf2c_read_unaligned_64((const void*)_bpf2c_addr);                  \
+    } _BPF2C_MACRO_END
+#define READ_ONCE_32(destination, source, offset)                                                  \
+    do {                                                                                           \
+        uintptr_t _bpf2c_addr = (uintptr_t)((source) + (offset));                                  \
+        (destination) = ((_bpf2c_addr & (sizeof(uint32_t) - 1U)) == 0U)                            \
+                            ? (uint32_t)ReadNoFence((volatile const long*)_bpf2c_addr)             \
+                            : _bpf2c_read_unaligned_32((const void*)_bpf2c_addr);                  \
+    } _BPF2C_MACRO_END
+#define READ_ONCE_16(destination, source, offset)                                                  \
+    do {                                                                                           \
+        uintptr_t _bpf2c_addr = (uintptr_t)((source) + (offset));                                  \
+        (destination) = ((_bpf2c_addr & (sizeof(uint16_t) - 1U)) == 0U)                            \
+                            ? (uint16_t)ReadNoFence16((volatile const short*)_bpf2c_addr)          \
+                            : _bpf2c_read_unaligned_16((const void*)_bpf2c_addr);                  \
+    } _BPF2C_MACRO_END
 #define READ_ONCE_8(destination, source, offset) \
-    destination = (uint8_t)ReadNoFence8((volatile const char*)(source + offset))
+    (destination) = (uint8_t)ReadNoFence8((volatile const char*)(uintptr_t)((source) + (offset)))
 
 // Sign-extending load macros for RFC 9669 LDXSB/LDXSH/LDXSW instructions.
-#define READ_ONCE_S32(destination, source, offset) \
-    destination = (uint64_t)(int64_t)(int32_t)ReadNoFence((volatile const long*)(source + offset))
-#define READ_ONCE_S16(destination, source, offset) \
-    destination = (uint64_t)(int64_t)(int16_t)ReadNoFence16((volatile const short*)(source + offset))
+#define READ_ONCE_S32(destination, source, offset)                                                 \
+    do {                                                                                           \
+        uintptr_t _bpf2c_addr = (uintptr_t)((source) + (offset));                                  \
+        uint32_t _bpf2c_val = ((_bpf2c_addr & (sizeof(uint32_t) - 1U)) == 0U)                      \
+                                  ? (uint32_t)ReadNoFence((volatile const long*)_bpf2c_addr)       \
+                                  : _bpf2c_read_unaligned_32((const void*)_bpf2c_addr);            \
+        (destination) = (uint64_t)(int64_t)(int32_t)_bpf2c_val;                                    \
+    } _BPF2C_MACRO_END
+#define READ_ONCE_S16(destination, source, offset)                                                 \
+    do {                                                                                           \
+        uintptr_t _bpf2c_addr = (uintptr_t)((source) + (offset));                                  \
+        uint16_t _bpf2c_val = ((_bpf2c_addr & (sizeof(uint16_t) - 1U)) == 0U)                      \
+                                  ? (uint16_t)ReadNoFence16((volatile const short*)_bpf2c_addr)    \
+                                  : _bpf2c_read_unaligned_16((const void*)_bpf2c_addr);            \
+        (destination) = (uint64_t)(int64_t)(int16_t)_bpf2c_val;                                    \
+    } _BPF2C_MACRO_END
 #define READ_ONCE_S8(destination, source, offset) \
-    destination = (uint64_t)(int64_t)(int8_t)ReadNoFence8((volatile const char*)(source + offset))
+    (destination) = (uint64_t)(int64_t)(int8_t)ReadNoFence8((volatile const char*)(uintptr_t)((source) + (offset)))
 
-#define WRITE_ONCE_64(destination, source, offset) \
-    WriteNoFence64((volatile long long*)(destination + offset), (long long)source)
-#define WRITE_ONCE_32(destination, source, offset) WriteNoFence((volatile long*)(destination + offset), (long)source)
-#define WRITE_ONCE_16(destination, source, offset) \
-    WriteNoFence16((volatile short*)(destination + offset), (short)source)
-#define WRITE_ONCE_8(destination, source, offset) WriteNoFence8((volatile char*)(destination + offset), (char)source)
+#define WRITE_ONCE_64(destination, source, offset)                                                 \
+    do {                                                                                           \
+        uintptr_t _bpf2c_addr = (uintptr_t)((destination) + (offset));                             \
+        uint64_t _bpf2c_val = (uint64_t)(source);                                                  \
+        if ((_bpf2c_addr & (sizeof(uint64_t) - 1U)) == 0U) {                                       \
+            WriteNoFence64((volatile long long*)_bpf2c_addr, (long long)_bpf2c_val);               \
+        } else {                                                                                   \
+            _bpf2c_write_unaligned_64((void*)_bpf2c_addr, _bpf2c_val);                             \
+        }                                                                                          \
+    } _BPF2C_MACRO_END
+#define WRITE_ONCE_32(destination, source, offset)                                                 \
+    do {                                                                                           \
+        uintptr_t _bpf2c_addr = (uintptr_t)((destination) + (offset));                             \
+        uint32_t _bpf2c_val = (uint32_t)(source);                                                  \
+        if ((_bpf2c_addr & (sizeof(uint32_t) - 1U)) == 0U) {                                       \
+            WriteNoFence((volatile long*)_bpf2c_addr, (long)(int32_t)_bpf2c_val);                  \
+        } else {                                                                                   \
+            _bpf2c_write_unaligned_32((void*)_bpf2c_addr, _bpf2c_val);                             \
+        }                                                                                          \
+    } _BPF2C_MACRO_END
+#define WRITE_ONCE_16(destination, source, offset)                                                 \
+    do {                                                                                           \
+        uintptr_t _bpf2c_addr = (uintptr_t)((destination) + (offset));                             \
+        uint16_t _bpf2c_val = (uint16_t)(source);                                                  \
+        if ((_bpf2c_addr & (sizeof(uint16_t) - 1U)) == 0U) {                                       \
+            WriteNoFence16((volatile short*)_bpf2c_addr, (short)_bpf2c_val);                       \
+        } else {                                                                                   \
+            _bpf2c_write_unaligned_16((void*)_bpf2c_addr, _bpf2c_val);                             \
+        }                                                                                          \
+    } _BPF2C_MACRO_END
+#define WRITE_ONCE_8(destination, source, offset) \
+    WriteNoFence8((volatile char*)(uintptr_t)((destination) + (offset)), (char)(source))
 
 #if !defined(htobe16)
 #define htobe16(X) swap16(X)
