@@ -1949,8 +1949,9 @@ bpf_code_generator::bpf_code_generator_program::encode_instructions(
                         if (map_it != map_definitions.end()) {
                             const auto& ann = ann_it->second;
                             output.lines.push_back("{");
+                            output.lines.push_back(INDENT "uint32_t _array_key = 0;");
                             output.lines.push_back(
-                                INDENT "uint32_t _array_key = *(uint32_t*)(uintptr_t)" + get_register_name(2) + ";");
+                                INDENT "READ_ONCE_32(_array_key, " + get_register_name(2) + ", 0);");
                             output.lines.push_back(std::format(INDENT "if (_array_key < {}) {{", ann.max_entries));
                             output.lines.push_back(std::format(
                                 INDENT INDENT "{} = (uint64_t)(uintptr_t)"

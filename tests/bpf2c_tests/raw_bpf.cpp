@@ -3,6 +3,7 @@
 
 #define CATCH_CONFIG_MAIN
 
+#include "bpf2c.h"
 #include "bpf_code_generator.h"
 #include "catch_wrapper.hpp"
 #include "test_helpers.h"
@@ -519,4 +520,85 @@ TEST_CASE("invalid ELF stream", "[raw_bpf_code_gen][negative]")
     } catch (const std::runtime_error& ex) {
         REQUIRE(ex.what() == std::string("can't process ELF file test"));
     }
+}
+
+TEST_CASE("READ_ONCE and WRITE_ONCE handle unaligned addresses without UB", "[raw_bpf_code_gen]")
+{
+    // Verify unaligned 16-, 32-, and 64-bit loads (unsigned and sign-extending) matching F01/F03/F05/F16/F18.
+    alignas(8) uint8_t buffer[16] = {
+        0x56, 0x8d, 0x87, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    uint64_t reg = 0;
+
+    // F01: unaligned 16-bit load at offset +1 -> 0x878d
+    READ_ONCE_16(reg, reinterpret_cast<uintptr_t>(buffer), OFFSET(1));
+    REQUIRE(reg == 0x878dULL);
+
+    // F03: unaligned 32-bit load at offset +2 -> 0x1d3edfb1
+    const uint8_t f03_bytes[6] = {0x94, 0x9d, 0xb1, 0xdf, 0x3e, 0x1d};
+    for (size_t i = 0; i < sizeof(f03_bytes); i++) {
+        buffer[i] = f03_bytes[i];
+    }
+    READ_ONCE_32(reg, reinterpret_cast<uintptr_t>(buffer), OFFSET(2));
+    REQUIRE(reg == 0x1d3edfb1ULL);
+
+    // F05: unaligned 64-bit load at offset +1 -> 0x040ac701102a2285
+    const uint8_t f05_bytes[9] = {0x71, 0x85, 0x22, 0x2a, 0x10, 0x01, 0xc7, 0x0a, 0x04};
+    for (size_t i = 0; i < sizeof(f05_bytes); i++) {
+        buffer[i] = f05_bytes[i];
+    }
+    READ_ONCE_64(reg, reinterpret_cast<uintptr_t>(buffer), OFFSET(1));
+    REQUIRE(reg == 0x040ac701102a2285ULL);
+
+    // F16: unaligned sign-extending 16-bit load (LDXSH) at offset +1 -> 0x3488
+    const uint8_t f16_bytes[3] = {0x48, 0x88, 0x34};
+    for (size_t i = 0; i < sizeof(f16_bytes); i++) {
+        buffer[i] = f16_bytes[i];
+    }
+    READ_ONCE_S16(reg, reinterpret_cast<uintptr_t>(buffer), OFFSET(1));
+    REQUIRE(reg == 0x3488ULL);
+
+    // F18: unaligned sign-extending 32-bit load (LDXSW) at offset +1 -> 0xfffffffffe0dbe79
+    const uint8_t f18_bytes[5] = {0x46, 0x79, 0xbe, 0x0d, 0xfe};
+    for (size_t i = 0; i < sizeof(f18_bytes); i++) {
+        buffer[i] = f18_bytes[i];
+    }
+    READ_ONCE_S32(reg, reinterpret_cast<uintptr_t>(buffer), OFFSET(1));
+    REQUIRE(reg == 0xfffffffffe0dbe79ULL);
+
+    // Verify unaligned 16-, 32-, and 64-bit stores and round-trip reads at odd/2-byte offsets.
+    alignas(8) uint8_t store_buf[16] = {};
+    const uintptr_t base = reinterpret_cast<uintptr_t>(store_buf);
+
+    WRITE_ONCE_16(base, static_cast<uint16_t>(0xbeefU), OFFSET(1));
+    READ_ONCE_16(reg, base, OFFSET(1));
+    REQUIRE(reg == 0xbeefULL);
+
+    WRITE_ONCE_32(base, static_cast<uint32_t>(0x80000000U), OFFSET(3));
+    READ_ONCE_32(reg, base, OFFSET(3));
+    REQUIRE(reg == 0x80000000ULL);
+    REQUIRE(store_buf[3] == 0x00U);
+    REQUIRE(store_buf[6] == 0x80U);
+
+    WRITE_ONCE_64(base, 0x0123456789abcdefULL, OFFSET(6));
+    READ_ONCE_64(reg, base, OFFSET(6));
+    REQUIRE(reg == 0x0123456789abcdefULL);
+}
+
+TEST_CASE("Unaligned memory codegen emits READ_ONCE and WRITE_ONCE macros", "[raw_bpf_code_gen]")
+{
+    const std::vector<ebpf_inst> instructions = {
+        {EBPF_OP_STW, BPF_REG_10, 0, -13, static_cast<int32_t>(0x80000000U)},
+        {EBPF_OP_LDXWSX, BPF_REG_0, BPF_REG_1, 1, 0},
+        {EBPF_OP_EXIT, 0, 0, 0, 0},
+    };
+
+    bpf_code_generator code("unaligned_mem_codegen", instructions);
+    std::ostringstream output;
+    code.emit_c_code(output);
+    const std::string generated_code = output.str();
+
+    REQUIRE(
+        generated_code.find("WRITE_ONCE_32(r10, (uint32_t)IMMEDIATE(-2147483648), OFFSET(-13));") !=
+        std::string::npos);
+    REQUIRE(generated_code.find("READ_ONCE_S32(r0, r1, OFFSET(1));") != std::string::npos);
 }
