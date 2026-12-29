@@ -1318,8 +1318,24 @@ bpf_code_generator::bpf_code_generator_program::generate_labels()
 {
     std::vector<output_instruction_t>& program_output = output_instructions;
 
+    // Mark second slots of 128-bit LD_IMM64 instructions so they are neither
+    // parsed as standalone jump instructions nor accepted as jump targets.
+    std::vector<bool> is_lddw_slot2(program_output.size(), false);
+    for (size_t i = 0; i < program_output.size(); i++) {
+        if (program_output[i].instruction.opcode == INST_OP_LDDW_IMM) {
+            if (i + 1 >= program_output.size()) {
+                throw bpf_code_generator_exception("invalid operand", program_output[i].instruction_offset);
+            }
+            is_lddw_slot2[i + 1] = true;
+            i++;
+        }
+    }
+
     // Tag jump targets.
     for (size_t i = 0; i < program_output.size(); i++) {
+        if (is_lddw_slot2[i]) {
+            continue;
+        }
         auto& output_instruction = program_output[i];
         if (!IS_JMP_CLASS_OPCODE(output_instruction.instruction.opcode)) {
             continue;
@@ -1333,10 +1349,12 @@ bpf_code_generator::bpf_code_generator_program::generate_labels()
         int32_t offset =
             ((output_instruction.instruction.opcode == INST_OP_JA32) ? output_instruction.instruction.imm
                                                                      : output_instruction.instruction.offset);
-        if ((i + offset + 1) >= program_output.size()) {
+        int64_t target_index = static_cast<int64_t>(i) + static_cast<int64_t>(offset) + 1;
+        if (target_index < 0 || static_cast<size_t>(target_index) >= program_output.size() ||
+            is_lddw_slot2[static_cast<size_t>(target_index)]) {
             throw bpf_code_generator_exception("invalid jump target", i);
         }
-        program_output[i + offset + 1].jump_target = true;
+        program_output[static_cast<size_t>(target_index)].jump_target = true;
     }
 
     // Add labels to instructions that are targets of jumps.
@@ -1357,7 +1375,12 @@ bpf_code_generator::bpf_code_generator_program::build_function_table()
     // Gather helper_functions.
     size_t index = 0;
     std::map<int32_t, size_t> id_to_index;
-    for (auto& output : program_output) {
+    for (size_t i = 0; i < program_output.size(); i++) {
+        auto& output = program_output[i];
+        if (output.instruction.opcode == INST_OP_LDDW_IMM) {
+            i++;
+            continue;
+        }
         if (output.instruction.opcode != INST_OP_CALL) {
             continue;
         }
@@ -1697,7 +1720,7 @@ bpf_code_generator::bpf_code_generator_program::encode_instructions(
             if (inst.opcode != INST_OP_LDDW_IMM) {
                 throw bpf_code_generator_exception("invalid operand", output.instruction_offset);
             }
-            if (i >= program_output.size()) {
+            if (i >= program_output.size() || program_output[i].instruction.opcode != 0) {
                 throw bpf_code_generator_exception("invalid operand", output.instruction_offset);
             }
             std::string destination = get_register_name(inst.dst);
@@ -1735,6 +1758,8 @@ bpf_code_generator::bpf_code_generator_program::encode_instructions(
                 // r0 = POINTER(_global_variable_sections[1].address_of_map_value + 4);
                 output.lines.push_back(std::format("{} = POINTER({});", destination, source));
                 referenced_map_indices.insert(map_definitions[output.relocation].index);
+            } else {
+                throw bpf_code_generator_exception("invalid operand", output.instruction_offset);
             }
         } break;
         case INST_CLS_LDX: {
