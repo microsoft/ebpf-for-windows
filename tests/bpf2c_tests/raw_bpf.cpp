@@ -520,3 +520,72 @@ TEST_CASE("invalid ELF stream", "[raw_bpf_code_gen][negative]")
         REQUIRE(ex.what() == std::string("can't process ELF file test"));
     }
 }
+
+TEST_CASE("ATOMIC32_XCHG casts InterlockedExchange return value to uint32_t", "[raw_bpf_code_gen]")
+{
+    // Minimal 5-instruction reproducer (BUG02_atomic32_xchg_minimal):
+    //   *(uint32_t*)(r10 - 4) = 0x80000001;
+    //   r2 = 0x1234;
+    //   r2 = atomic32_xchg((uint32_t*)(r10 - 4), r2);  // expected r2 == 0x0000000080000001
+    //   r0 = r2;
+    //   exit;
+    const std::vector<ebpf_inst> instructions = {
+        {EBPF_OP_STW, BPF_REG_10, 0, -4, static_cast<int32_t>(0x80000001U)},
+        {EBPF_OP_MOV64_IMM, BPF_REG_2, 0, 0, 0x1234},
+        {EBPF_OP_ATOMIC32_STORE, BPF_REG_10, BPF_REG_2, -4, EBPF_ATOMIC_OP_XCHG},
+        {EBPF_OP_MOV64_REG, BPF_REG_0, BPF_REG_2, 0, 0},
+        {EBPF_OP_EXIT, 0, 0, 0, 0},
+    };
+
+    bpf_code_generator code("atomic32_xchg_zero_extend", instructions);
+    std::ostringstream output;
+    code.emit_c_code(output);
+    const std::string generated_code = output.str();
+
+    REQUIRE(
+        generated_code.find(
+            "r2 = (uint32_t)InterlockedExchange((volatile long*)(uintptr_t)(r10 + OFFSET(-4)), (uint32_t)r2);") !=
+        std::string::npos);
+    REQUIRE(generated_code.find("= InterlockedExchange(") == std::string::npos);
+}
+
+TEST_CASE("ATOMIC32_XCHG minimized F15 witness and ATOMIC64_XCHG cast return values", "[raw_bpf_code_gen]")
+{
+    // Phase 2A minimized F15 witness (expected result 0xdeadbeef1747c20e; unpatched returns 0x215241101747c20e).
+    const std::vector<ebpf_inst> f15_instructions = {
+        {EBPF_OP_LDDW, BPF_REG_4, 0, 0, static_cast<int32_t>(0xb6d550cfU)},
+        {0, 0, 0, 0, static_cast<int32_t>(0x9747c20eU)},
+        {EBPF_OP_STXDW, BPF_REG_10, BPF_REG_4, -16, 0},
+        {EBPF_OP_LDDW, BPF_REG_0, 0, 0, static_cast<int32_t>(0x80000000U)},
+        {0, 0, 0, 0, static_cast<int32_t>(0xdeadbeefU)},
+        {EBPF_OP_LDDW, BPF_REG_2, 0, 0, static_cast<int32_t>(0x8a71d206U)},
+        {0, 0, 0, 0, static_cast<int32_t>(0x4aa77aecU)},
+        {EBPF_OP_ATOMIC32_STORE, BPF_REG_10, BPF_REG_2, -12, EBPF_ATOMIC_OP_XCHG},
+        {EBPF_OP_XOR64_REG, BPF_REG_0, BPF_REG_2, 0, 0},
+        {EBPF_OP_EXIT, 0, 0, 0, 0},
+    };
+
+    bpf_code_generator f15_code("atomic32_xchg_f15", f15_instructions);
+    std::ostringstream f15_output;
+    f15_code.emit_c_code(f15_output);
+    const std::string f15_generated = f15_output.str();
+
+    REQUIRE(f15_generated.find("r2 = (uint32_t)InterlockedExchange(") != std::string::npos);
+    REQUIRE(f15_generated.find("= InterlockedExchange(") == std::string::npos);
+
+    // Verify 64-bit ATOMIC64_XCHG also emits the explicit (uint64_t) cast consistently.
+    const std::vector<ebpf_inst> xchg64_instructions = {
+        {EBPF_OP_MOV64_IMM, BPF_REG_2, 0, 0, 1},
+        {EBPF_OP_STXDW, BPF_REG_10, BPF_REG_2, -8, 0},
+        {EBPF_OP_ATOMIC_STORE, BPF_REG_10, BPF_REG_2, -8, EBPF_ATOMIC_OP_XCHG},
+        {EBPF_OP_MOV64_REG, BPF_REG_0, BPF_REG_2, 0, 0},
+        {EBPF_OP_EXIT, 0, 0, 0, 0},
+    };
+
+    bpf_code_generator xchg64_code("atomic64_xchg_cast", xchg64_instructions);
+    std::ostringstream xchg64_output;
+    xchg64_code.emit_c_code(xchg64_output);
+    const std::string xchg64_generated = xchg64_output.str();
+
+    REQUIRE(xchg64_generated.find("r2 = (uint64_t)InterlockedExchange64(") != std::string::npos);
+}
