@@ -1856,8 +1856,9 @@ bpf_code_generator::bpf_code_generator_program::encode_instructions(
                 case EBPF_ATOMIC_XCHG:
                     is_complex = true;
                     line = std::format(
-                        "{} = InterlockedExchange{}(({}*)(uintptr_t)({} + {}), {});",
+                        "{} = ({})InterlockedExchange{}(({}*)(uintptr_t)({} + {}), {});",
                         raw_source,
+                        size_type,
                         size_64_or_blank,
                         lock_type,
                         destination,
