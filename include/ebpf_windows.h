@@ -2,7 +2,14 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#if defined(__GNUC__) || defined(__clang__) || (defined(_MSC_VER) && defined(__cplusplus) && _MSC_VER >= 1900)
+#define EBPF_OFFSET_OF(s, m) __builtin_offsetof(s, m)
+#elif !defined(NO_CRT) && !defined(_NO_CRT_STDIO_INLINE)
+#include <stddef.h>
+#define EBPF_OFFSET_OF(s, m) offsetof(s, m)
+#else
 #define EBPF_OFFSET_OF(s, m) (((size_t) & ((s*)0)->m))
+#endif
 #define EBPF_FIELD_SIZE(s, m) (sizeof(((s*)0)->m))
 #define EBPF_SIZE_INCLUDING_FIELD(s, m) (EBPF_OFFSET_OF(s, m) + EBPF_FIELD_SIZE(s, m))
 
