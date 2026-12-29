@@ -321,7 +321,7 @@ TEST_CASE("namespace object ID and traversal matrix", "[namespace][namespace_obj
             ebpf_core_object_t* previous = nullptr;
             for (;;) {
                 ebpf_core_object_t* found = nullptr;
-                EBPF_OBJECT_REFERENCE_NEXT_OBJECT_FOR_TEARDOWN(previous, type, &found);
+                EBPF_OBJECT_REFERENCE_NEXT_OBJECT_ALL_NAMESPACES(previous, type, &found);
                 EBPF_OBJECT_RELEASE_REFERENCE(previous);
                 previous = found;
                 if (found == nullptr) {

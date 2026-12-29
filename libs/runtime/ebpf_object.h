@@ -60,8 +60,8 @@ extern "C"
     ebpf_object_reference_next_object(namespace_id, object, type, next_object, EBPF_FILE_ID, __LINE__)
 
 // Trusted teardown only; namespace-sensitive discovery must use EBPF_OBJECT_REFERENCE_NEXT_OBJECT.
-#define EBPF_OBJECT_REFERENCE_NEXT_OBJECT_FOR_TEARDOWN(object, type, next_object) \
-    ebpf_object_reference_next_object_for_teardown(object, type, next_object, EBPF_FILE_ID, __LINE__)
+#define EBPF_OBJECT_REFERENCE_NEXT_OBJECT_ALL_NAMESPACES(object, type, next_object) \
+    ebpf_object_reference_next_object_all_namespaces(object, type, next_object, EBPF_FILE_ID, __LINE__)
 
 /**
  * @brief Macro to locate an object by its ID and acquire a reference on it and record the file and line number of
@@ -275,7 +275,7 @@ extern "C"
      * @brief Traverse all namespaces during trusted subsystem teardown only.
      */
     void
-    ebpf_object_reference_next_object_for_teardown(
+    ebpf_object_reference_next_object_all_namespaces(
         _In_opt_ const ebpf_core_object_t* previous_object,
         ebpf_object_type_t type,
         _Outptr_result_maybenull_ ebpf_core_object_t** next_object,

@@ -174,7 +174,7 @@ BEGIN
 
     HLP_EBPF_SHOW_DISASSEMBLY "Shows disassembly of an eBPF program.\n"
     HLP_EBPF_SHOW_DISASSEMBLY_EX "\
-\nUsage: %1!s! [filename=]<string> [[section=]<string>] [[program=]<string>] [namespace={GUID}]\
+\nUsage: %1!s! [filename=]<string> [[section=]<string>] [[program=]<string>]\
 \n\
 \nParameters:\
 \n\
@@ -190,7 +190,7 @@ BEGIN
 \n"
     HLP_EBPF_SHOW_SECTIONS  "Shows sections of an eBPF file.\n"
     HLP_EBPF_SHOW_SECTIONS_EX "\
-\nUsage: %1!s! [filename=]<string> [[section=]<string>] [namespace={GUID}]\
+\nUsage: %1!s! [filename=]<string> [[section=]<string>]\
 \n                     [[level=]normal|verbose]\
 \n\
 \nParameters:\
@@ -212,7 +212,7 @@ BEGIN
     HLP_EBPF_SHOW_VERIFICATION
                             "Shows results of trying to verify an eBPF program.\n"
     HLP_EBPF_SHOW_VERIFICATION_EX "\
-\nUsage: %1!s! [filename=]<string> [[section=]<string>] [[program=]<string>] [namespace={GUID}]\
+\nUsage: %1!s! [filename=]<string> [[section=]<string>] [[program=]<string>]\
 \n                     [[type=]<string>] [[level=]normal|verbose]\
 \n\
 \nParameters:\
@@ -258,14 +258,14 @@ BEGIN
 
     HLP_EBPF_SHOW_PROCESSES  "Shows processes using eBPF.\n"
     HLP_EBPF_SHOW_PROCESSES_EX "\
-\nUsage: %1!s! [namespace={GUID}]\
+\nUsage: %1!s!\
 \n\
 \nRemarks: Shows processes using eBPF.\
 \n"
 
     HLP_EBPF_SHOW_HASH  "Shows hash embedded in PE file.\n"
     HLP_EBPF_SHOW_HASH_EX "\
-\nUsage: %1!s! <filename> [namespace={GUID}]\
+\nUsage: %1!s! <filename>\
 \n\
 \nParameters:\
 \n\

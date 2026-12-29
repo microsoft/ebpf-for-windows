@@ -36,7 +36,7 @@ initialize_sync_device_handle();
 _Must_inspect_result_ ebpf_result_t
 initialize_async_device_handle();
 
-// Terminal cleanup for the current thread's synchronous namespace selector.
+// Close the current thread's synchronous driver handle, discarding its namespace selection.
 void
 clean_up_sync_device_handle();
 

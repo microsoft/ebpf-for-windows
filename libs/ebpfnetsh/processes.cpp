@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 
 #define EBPF_DEVICE_NAME L"\\Device\\EbpfIoDevice"
-#include "namespaces.h"
 #include "processes.h"
 
 #include <iomanip>
@@ -201,14 +200,15 @@ handle_ebpf_show_processes(
     IN LPCVOID data,
     OUT BOOL* done)
 {
-    EBPF_NETSH_NAMESPACE_OVERRIDE(handle_ebpf_show_processes);
     UNREFERENCED_PARAMETER(argv);
-    UNREFERENCED_PARAMETER(current_index);
-    UNREFERENCED_PARAMETER(argc);
     UNREFERENCED_PARAMETER(machine);
     UNREFERENCED_PARAMETER(flags);
     UNREFERENCED_PARAMETER(data);
     UNREFERENCED_PARAMETER(done);
+
+    if (current_index != argc) {
+        return ERROR_INVALID_SYNTAX;
+    }
 
     // Check whether we are running elevated.
     if (!_is_elevated()) {

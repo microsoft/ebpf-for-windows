@@ -505,7 +505,7 @@ ebpf_object_reference_next_object(
 }
 
 void
-ebpf_object_reference_next_object_for_teardown(
+ebpf_object_reference_next_object_all_namespaces(
     _In_opt_ const ebpf_core_object_t* previous_object,
     ebpf_object_type_t object_type,
     _Outptr_result_maybenull_ ebpf_core_object_t** next_object,

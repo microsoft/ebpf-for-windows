@@ -683,7 +683,7 @@ ebpf_link_terminate()
     ebpf_core_object_t* previous_object = NULL;
 
     for (;;) {
-        EBPF_OBJECT_REFERENCE_NEXT_OBJECT_FOR_TEARDOWN(previous_object, EBPF_OBJECT_LINK, &object);
+        EBPF_OBJECT_REFERENCE_NEXT_OBJECT_ALL_NAMESPACES(previous_object, EBPF_OBJECT_LINK, &object);
 
         // Release the previous object reference after acquiring the next reference to avoid accessing a freed object.
         if (previous_object) {
