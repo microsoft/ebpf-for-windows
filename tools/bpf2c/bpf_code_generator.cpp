@@ -1492,10 +1492,12 @@ bpf_code_generator::bpf_code_generator_program::encode_instructions(
                         bits,
                         source));
                     output.lines.push_back("}");
-                } else {
+                } else if (inst.offset == 0) {
                     // Unsigned division.
                     output.lines.push_back(std::format(
                         "{} = {}{} ? ({}{} / {}{}) : 0;", destination, type, source, type, destination, type, source));
+                } else {
+                    throw bpf_code_generator_exception("invalid operand", output.instruction_offset);
                 }
                 break;
             case AluOperations::Or:
@@ -1571,7 +1573,7 @@ bpf_code_generator::bpf_code_generator_program::encode_instructions(
                         bits,
                         destination));
                     output.lines.push_back("}");
-                } else {
+                } else if (inst.offset == 0) {
                     // Unsigned modulo.
                     output.lines.push_back(std::format(
                         "{} = {}{} ? ({}{} % {}{}) : {}{};",
@@ -1584,6 +1586,8 @@ bpf_code_generator::bpf_code_generator_program::encode_instructions(
                         source,
                         type,
                         destination));
+                } else {
+                    throw bpf_code_generator_exception("invalid operand", output.instruction_offset);
                 }
                 break;
             case AluOperations::Xor:
@@ -1596,12 +1600,21 @@ bpf_code_generator::bpf_code_generator_program::encode_instructions(
                     output.lines.push_back(std::format("{} = {};", destination, source));
                     break;
                 case 8:
+                    if (!(inst.opcode & INST_SRC_REG)) {
+                        throw bpf_code_generator_exception("invalid operand", output.instruction_offset);
+                    }
                     output.lines.push_back(std::format("{} = {}(int8_t){};", destination, type, source));
                     break;
                 case 16:
+                    if (!(inst.opcode & INST_SRC_REG)) {
+                        throw bpf_code_generator_exception("invalid operand", output.instruction_offset);
+                    }
                     output.lines.push_back(std::format("{} = {}(int16_t){};", destination, type, source));
                     break;
                 case 32:
+                    if (!(inst.opcode & INST_SRC_REG)) {
+                        throw bpf_code_generator_exception("invalid operand", output.instruction_offset);
+                    }
                     output.lines.push_back(std::format("{} = {}(int32_t){};", destination, type, source));
                     break;
                 default:
@@ -1742,7 +1755,11 @@ bpf_code_generator::bpf_code_generator_program::encode_instructions(
             std::string destination = get_register_name(inst.dst);
             std::string source = get_register_name(inst.src);
             std::string offset = "OFFSET(" + std::to_string(inst.offset) + ")";
-            bool is_sign_extend = (inst.opcode & INST_MODE_MASK) == INST_MODE_MEMSX;
+            uint8_t ldx_mode = inst.opcode & INST_MODE_MASK;
+            if (ldx_mode != EBPF_MODE_MEM && ldx_mode != INST_MODE_MEMSX) {
+                throw bpf_code_generator_exception("invalid operand", output.instruction_offset);
+            }
+            bool is_sign_extend = (ldx_mode == INST_MODE_MEMSX);
             switch (inst.opcode & INST_SIZE_DW) {
             case INST_SIZE_B:
                 size_num = "8";
@@ -2071,6 +2088,14 @@ bpf_code_generator::bpf_code_generator_program::encode_instructions(
 
         default:
             throw bpf_code_generator_exception("invalid operand", output.instruction_offset);
+        }
+    }
+
+    if (!program_output.empty()) {
+        uint8_t last_opcode = program_output.back().instruction.opcode;
+        if (last_opcode != INST_OP_EXIT && last_opcode != INST_OP_JA16 && last_opcode != INST_OP_JA32) {
+            throw bpf_code_generator_exception(
+                "program must end with exit or unconditional jump", program_output.back().instruction_offset);
         }
     }
 
