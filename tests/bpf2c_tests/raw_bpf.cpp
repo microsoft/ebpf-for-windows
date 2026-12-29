@@ -520,3 +520,35 @@ TEST_CASE("invalid ELF stream", "[raw_bpf_code_gen][negative]")
         REQUIRE(ex.what() == std::string("can't process ELF file test"));
     }
 }
+
+TEST_CASE("EBPF_OFFSET_OF avoids null-pointer dereference UB", "[raw_bpf_code_gen]")
+{
+    static_assert(
+        EBPF_OFFSET_OF(ebpf_extension_header_t, version) == 0,
+        "EBPF_OFFSET_OF must remain a valid integral constant expression");
+    REQUIRE(EBPF_OFFSET_OF(ebpf_extension_header_t, size) == offsetof(ebpf_extension_header_t, size));
+    REQUIRE(
+        EBPF_SIZE_INCLUDING_FIELD(ebpf_extension_header_t, total_size) == sizeof(ebpf_extension_header_t));
+
+    // Minimal valid RFC 9669 add64 program; emitting C code evaluates
+    // EBPF_NATIVE_PROGRAM_ENTRY_CURRENT_VERSION_SIZE via EBPF_OFFSET_OF (bpf_code_generator.cpp:2740).
+    const std::vector<ebpf_inst> instructions = {
+        {EBPF_OP_MOV64_IMM, BPF_REG_1, 0, 0, 40},
+        {EBPF_OP_ADD64_IMM, BPF_REG_1, 0, 0, 2},
+        {EBPF_OP_JNE_IMM, BPF_REG_1, 0, 6, 42},
+        {EBPF_OP_MOV64_IMM, BPF_REG_2, 0, 0, 41},
+        {EBPF_OP_MOV64_IMM, BPF_REG_3, 0, 0, 1},
+        {EBPF_OP_ADD64_REG, BPF_REG_2, BPF_REG_3, 0, 0},
+        {EBPF_OP_JNE_IMM, BPF_REG_2, 0, 2, 42},
+        {EBPF_OP_MOV64_IMM, BPF_REG_0, 0, 0, 1},
+        {EBPF_OP_EXIT, 0, 0, 0, 0},
+        {EBPF_OP_MOV64_IMM, BPF_REG_0, 0, 0, 0},
+        {EBPF_OP_EXIT, 0, 0, 0, 0},
+    };
+
+    bpf_code_generator code("vec_prog", instructions);
+    std::ostringstream output;
+    code.emit_c_code(output);
+    const std::string generated_code = output.str();
+    REQUIRE(generated_code.find("// Version header.") != std::string::npos);
+}
