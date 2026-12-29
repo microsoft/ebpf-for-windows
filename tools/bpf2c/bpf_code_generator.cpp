@@ -962,6 +962,7 @@ bpf_code_generator::parse_legacy_maps_section(const unsafe_string& name)
     }
 
     size_t old_map_count = map_definitions.size();
+    std::set<size_t> used_map_indices;
     for (ELFIO::Elf_Xword i = 0; i < symbols.get_symbols_num(); i++) {
         std::string unsafe_symbol_name;
         ELFIO::Elf64_Addr symbol_value{};
@@ -982,14 +983,22 @@ bpf_code_generator::parse_legacy_maps_section(const unsafe_string& name)
             symbol_other);
 
         if (symbol_section_index == map_section->get_index()) {
+            if (unsafe_symbol_name.empty()) {
+                continue;
+            }
             if (symbol_size != map_record_size) {
                 throw bpf_code_generator_exception("invalid map size");
             }
-            if (symbol_value > map_section->get_size()) {
+            if (symbol_value > map_section->get_size() || (symbol_value + symbol_size) < symbol_value ||
+                (symbol_value + symbol_size) > map_section->get_size()) {
                 throw bpf_code_generator_exception("invalid symbol value");
             }
-            if ((symbol_value + symbol_size) > map_section->get_size()) {
-                throw bpf_code_generator_exception("invalid symbol value");
+            if ((symbol_value % map_record_size) != 0) {
+                throw bpf_code_generator_exception("unaligned legacy map symbol offset");
+            }
+            size_t map_index = old_map_count + (symbol_value / map_record_size);
+            if (map_definitions.contains(unsafe_symbol_name) || !used_map_indices.insert(map_index).second) {
+                throw bpf_code_generator_exception("duplicate or overlapping legacy map definition");
             }
 
             // Copy the data from the record into an ebpf_map_definition_in_file_t structure,
@@ -2208,10 +2217,12 @@ bpf_code_generator::emit_c_code(std::ostream& output_stream)
 
         // Sort maps by index.
         std::vector<std::tuple<bpf_code_generator::unsafe_string, map_info_t>> maps_by_index(map_size);
+        std::vector<bool> index_populated(map_size, false);
         for (const auto& pair : map_definitions) {
-            if (pair.second.index >= maps_by_index.size()) {
+            if (pair.second.index >= maps_by_index.size() || index_populated[pair.second.index]) {
                 throw bpf_code_generator_exception("Invalid map section");
             }
+            index_populated[pair.second.index] = true;
             maps_by_index[pair.second.index] = pair;
         }
 
