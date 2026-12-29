@@ -520,3 +520,67 @@ TEST_CASE("invalid ELF stream", "[raw_bpf_code_gen][negative]")
         REQUIRE(ex.what() == std::string("can't process ELF file test"));
     }
 }
+
+TEST_CASE("Non-terminating program without EXIT or JA is rejected", "[raw_bpf_code_gen][negative]")
+{
+    verify_invalid_opcode_sequence(
+        {{EBPF_OP_MOV64_IMM, BPF_REG_0, 0, 0, 0}},
+        "program must end with exit or unconditional jump at offset 0");
+}
+
+TEST_CASE("DIV and MOD reject invalid offset values outside {0, 1}", "[raw_bpf_code_gen][negative]")
+{
+    verify_invalid_opcode_sequence(
+        {
+            {EBPF_OP_MOV64_IMM, BPF_REG_0, 0, 0, 100},
+            {EBPF_OP_MOV64_IMM, BPF_REG_2, 0, 0, 7},
+            {EBPF_OP_DIV_IMM, BPF_REG_0, 0, -1, 7},
+            {EBPF_OP_EXIT, 0, 0, 0, 0},
+        },
+        "invalid operand at offset 2");
+
+    verify_invalid_opcode_sequence(
+        {
+            {EBPF_OP_MOV64_IMM, BPF_REG_0, 0, 0, 100},
+            {EBPF_OP_MOV64_IMM, BPF_REG_2, 0, 0, 7},
+            {EBPF_OP_MOD64_IMM, BPF_REG_0, 0, 2, 7},
+            {EBPF_OP_EXIT, 0, 0, 0, 0},
+        },
+        "invalid operand at offset 2");
+}
+
+TEST_CASE("MOVSX rejects immediate source encoding", "[raw_bpf_code_gen][negative]")
+{
+    verify_invalid_opcode_sequence(
+        {
+            {EBPF_OP_MOV64_IMM, BPF_REG_2, 0, 0, -5},
+            {EBPF_OP_MOV_IMM, BPF_REG_0, 0, 8, -5},
+            {EBPF_OP_EXIT, 0, 0, 0, 0},
+        },
+        "invalid operand at offset 1");
+
+    verify_invalid_opcode_sequence(
+        {
+            {EBPF_OP_MOV64_IMM, BPF_REG_0, 0, 16, -5},
+            {EBPF_OP_EXIT, 0, 0, 0, 0},
+        },
+        "invalid operand at offset 0");
+
+    verify_invalid_opcode_sequence(
+        {
+            {EBPF_OP_MOV64_IMM, BPF_REG_0, 0, 32, -5},
+            {EBPF_OP_EXIT, 0, 0, 0, 0},
+        },
+        "invalid operand at offset 0");
+}
+
+TEST_CASE("LDX rejects modes other than EBPF_MODE_MEM and EBPF_MODE_MEMSX", "[raw_bpf_code_gen][negative]")
+{
+    verify_invalid_opcode_sequence(
+        {
+            {EBPF_OP_STDW, BPF_REG_10, 0, -8, 0x1234},
+            {(EBPF_CLS_LDX | EBPF_MODE_IMM | EBPF_SIZE_W), BPF_REG_0, BPF_REG_10, -8, 0},
+            {EBPF_OP_EXIT, 0, 0, 0, 0},
+        },
+        "invalid operand at offset 1");
+}
