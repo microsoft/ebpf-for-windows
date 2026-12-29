@@ -1544,7 +1544,11 @@ bpf_code_generator::bpf_code_generator_program::encode_instructions(
                 }
                 break;
             case AluOperations::Neg:
-                output.lines.push_back(std::format("{} = -(int64_t){};", destination, destination));
+                if (is64bit) {
+                    output.lines.push_back(std::format("{} = (uint64_t)(0ULL - (uint64_t){});", destination, destination));
+                } else {
+                    output.lines.push_back(std::format("{} = (uint32_t)(0U - (uint32_t){});", destination, destination));
+                }
                 break;
             case AluOperations::Mod:
                 type = (is64bit) ? "" : "(uint32_t)";

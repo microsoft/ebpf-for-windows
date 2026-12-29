@@ -520,3 +520,55 @@ TEST_CASE("invalid ELF stream", "[raw_bpf_code_gen][negative]")
         REQUIRE(ex.what() == std::string("can't process ELF file test"));
     }
 }
+
+TEST_CASE("NEG64 and NEG32 emit unsigned modular subtraction instead of -(int64_t)", "[raw_bpf_code_gen]")
+{
+    // Minimized F14 reproducer (BUG07_neg64_int64_min_F14):
+    //   r0 = 0x7fffffffffffffff;
+    //   r0 += 1;      // r0 == 0x8000000000000000 (INT64_MIN)
+    //   r0 = -r0;     // NEG64 (0x87): expected 0x8000000000000000 without signed overflow UB
+    //   exit;
+    const std::vector<ebpf_inst> neg64_instructions = {
+        {EBPF_OP_LDDW, BPF_REG_0, 0, 0, static_cast<int32_t>(0xffffffffU)},
+        {0, 0, 0, 0, 0x7fffffff},
+        {EBPF_OP_ADD64_IMM, BPF_REG_0, 0, 0, 1},
+        {EBPF_OP_NEG64, BPF_REG_0, 0, 0, 0},
+        {EBPF_OP_EXIT, 0, 0, 0, 0},
+    };
+
+    bpf_code_generator neg64_code("neg64_int64_min", neg64_instructions);
+    std::ostringstream neg64_output;
+    neg64_code.emit_c_code(neg64_output);
+    const std::string neg64_generated = neg64_output.str();
+
+    REQUIRE(neg64_generated.find("r0 = (uint64_t)(0ULL - (uint64_t)r0);") != std::string::npos);
+    REQUIRE(neg64_generated.find("-(int64_t)") == std::string::npos);
+
+    // Minimized F13 reproducer (BUG07_neg32_int64_min_F13):
+    //   r0 = 0x7fffffffffffffff;
+    //   r0 += 1;      // r0 == 0x8000000000000000 (INT64_MIN)
+    //   w0 = -w0;     // NEG32 (0x84): expected 0x0 (upper 32 bits zero-extended)
+    //   exit;
+    const std::vector<ebpf_inst> neg32_instructions = {
+        {EBPF_OP_LDDW, BPF_REG_0, 0, 0, static_cast<int32_t>(0xffffffffU)},
+        {0, 0, 0, 0, 0x7fffffff},
+        {EBPF_OP_ADD64_IMM, BPF_REG_0, 0, 0, 1},
+        {EBPF_OP_NEG, BPF_REG_0, 0, 0, 0},
+        {EBPF_OP_EXIT, 0, 0, 0, 0},
+    };
+
+    bpf_code_generator neg32_code("neg32_int64_min", neg32_instructions);
+    std::ostringstream neg32_output;
+    neg32_code.emit_c_code(neg32_output);
+    const std::string neg32_generated = neg32_output.str();
+
+    REQUIRE(neg32_generated.find("r0 = (uint32_t)(0U - (uint32_t)r0);") != std::string::npos);
+    REQUIRE(neg32_generated.find("-(int64_t)") == std::string::npos);
+
+    // Confirm exact two's-complement wraparound semantics on INT64_MIN and INT32_MIN.
+    const uint64_t int64_min_bits = 0x8000000000000000ULL;
+    REQUIRE(static_cast<uint64_t>(0ULL - static_cast<uint64_t>(int64_min_bits)) == 0x8000000000000000ULL);
+    REQUIRE(static_cast<uint64_t>(static_cast<uint32_t>(0U - static_cast<uint32_t>(int64_min_bits))) == 0ULL);
+    const uint64_t int32_min_bits = 0x0000000080000000ULL;
+    REQUIRE(static_cast<uint64_t>(static_cast<uint32_t>(0U - static_cast<uint32_t>(int32_min_bits))) == 0x80000000ULL);
+}
