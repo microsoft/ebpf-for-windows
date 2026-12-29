@@ -23,8 +23,9 @@ function Invoke-TracingScript {
     $stdout = [System.IO.Path]::GetTempFileName()
     $stderr = [System.IO.Path]::GetTempFileName()
     try {
+        # Start-Process joins the list into one command line, so the path is quoted here in case it has spaces.
         $process = Start-Process -FilePath 'powershell.exe' -NoNewWindow -Wait -PassThru `
-            -ArgumentList (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script) + $ScriptArguments) `
+            -ArgumentList (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$script`"") + $ScriptArguments) `
             -RedirectStandardOutput $stdout -RedirectStandardError $stderr
         return [pscustomobject]@{
             ExitCode = $process.ExitCode
