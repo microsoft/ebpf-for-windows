@@ -1094,6 +1094,30 @@ bpf_code_generator::build_global_helper_index()
     // Subprogram local offsets restart at 0 and could collide with main program offsets.
     static const std::unordered_map<uint32_t, ebpf_verifier_map_info_t> empty_annotations;
 
+    // Assign collision-free C identifiers for all programs and resolve local-call targets.
+    std::set<std::string> used_program_c_names;
+    for (auto& [prog_key, program] : programs) {
+        auto effective_name = !program.program_name.empty() ? program.program_name : prog_key;
+        std::string base = effective_name.c_identifier();
+        std::string candidate = base;
+        size_t suffix = 1;
+        while (!used_program_c_names.insert(candidate).second) {
+            candidate = base + "_" + std::to_string(suffix++);
+        }
+        program.sanitized_program_name = candidate;
+    }
+    for (auto& [_, program] : programs) {
+        for (auto& inst : program.output_instructions) {
+            if (inst.instruction.opcode == INST_OP_CALL && inst.instruction.src == INST_CALL_LOCAL &&
+                !inst.relocation.empty()) {
+                auto target_it = programs.find(inst.relocation);
+                if (target_it != programs.end() && !target_it->second.sanitized_program_name.empty()) {
+                    inst.call_target_c_name = target_it->second.sanitized_program_name;
+                }
+            }
+        }
+    }
+
     // Check if the module has any subprograms (.text section functions).
     bool has_subprograms = false;
     for (const auto& [_, program] : programs) {
@@ -2046,7 +2070,8 @@ bpf_code_generator::bpf_code_generator_program::encode_instructions(
                     get_register_name(1) + ", " + get_register_name(2) + ", " + get_register_name(3) + ", " +
                     get_register_name(4) + ", " + get_register_name(5) + ", context);");
             } else if (inst.opcode == INST_OP_CALL && inst.src == INST_CALL_LOCAL) {
-                std::string function_name = output.relocation.c_identifier();
+                std::string function_name =
+                    !output.call_target_c_name.empty() ? output.call_target_c_name : output.relocation.c_identifier();
                 output.lines.push_back(
                     get_register_name(0) + " = " + function_name + "(" + get_register_name(1) + ", " +
                     get_register_name(2) + ", " + get_register_name(3) + ", " + get_register_name(4) + ", " +
@@ -2083,8 +2108,10 @@ bpf_code_generator::emit_subprogram(std::ostream& output_stream, const bpf_code_
     std::string prolog_line_info;
 
     // Emit entry point.
+    const std::string sub_c_id = !subprogram.sanitized_program_name.empty() ? subprogram.sanitized_program_name
+                                                                            : subprogram.program_name.c_identifier();
     output_stream << prolog_line_info << "static uint64_t\n"
-                  << subprogram.program_name.c_identifier()
+                  << sub_c_id
                   << "(uint64_t r1, uint64_t r2, uint64_t r3, uint64_t r4, uint64_t r5, uint64_t r10, void* context, "
                      "const program_runtime_context_t* runtime_context)"
                   << std::endl;
@@ -2394,6 +2421,8 @@ bpf_code_generator::emit_c_code(std::ostream& output_stream)
         }
 
         auto program_name = !program.program_name.empty() ? program.program_name : name;
+        const std::string prog_c_id =
+            !program.sanitized_program_name.empty() ? program.sanitized_program_name : program_name.c_identifier();
 
         // Skip subprograms — their helpers are included in the entry program's helper array.
         if (is_subprogram(program)) {
@@ -2410,7 +2439,7 @@ bpf_code_generator::emit_c_code(std::ostream& output_stream)
             // program does NOT transitively use are emitted as sentinels
             // (helper_id = 0, name = "") so the native loader can skip them during
             // resolution and hash computation.
-            std::string helper_array_name = program_name.c_identifier() + "_helpers";
+            std::string helper_array_name = prog_c_id + "_helpers";
             output_stream << "static helper_function_entry_t " << helper_array_name << "[] = {" << std::endl;
 
             // Build the set of helper IDs this entry program actually needs.
@@ -2439,7 +2468,7 @@ bpf_code_generator::emit_c_code(std::ostream& output_stream)
         } else if (program.helper_functions.size() > 0) {
             // No subprograms: emit helpers in helper.index order so helper_data[]
             // layout matches encoded helper call indices.
-            std::string helper_array_name = program_name.c_identifier() + "_helpers";
+            std::string helper_array_name = prog_c_id + "_helpers";
             output_stream << "static helper_function_entry_t " << helper_array_name << "[] = {" << std::endl;
 
             std::map<size_t, std::pair<unsafe_string, int32_t>> helpers_by_index;
@@ -2483,7 +2512,7 @@ bpf_code_generator::emit_c_code(std::ostream& output_stream)
         }
 
         if (!global_btf_resolved_functions_ordered.empty()) {
-            std::string btf_array_name = program_name.c_identifier() + "_btf_resolved_functions";
+            std::string btf_array_name = prog_c_id + "_btf_resolved_functions";
             output_stream << "static btf_resolved_function_entry_t " << btf_array_name << "[] = {" << std::endl;
 
             auto transitive_dependencies = get_btf_resolved_function_dependencies(program_name);
@@ -2513,7 +2542,7 @@ bpf_code_generator::emit_c_code(std::ostream& output_stream)
             output_stream << "};" << std::endl;
             output_stream << std::endl;
         } else if (program.btf_resolved_functions.size() > 0) {
-            std::string btf_array_name = program_name.c_identifier() + "_btf_resolved_functions";
+            std::string btf_array_name = prog_c_id + "_btf_resolved_functions";
             output_stream << "static btf_resolved_function_entry_t " << btf_array_name << "[] = {" << std::endl;
 
             using btf_resolved_function_map_value_t =
@@ -2547,8 +2576,11 @@ bpf_code_generator::emit_c_code(std::ostream& output_stream)
             output_stream << "// Forward references for local functions." << std::endl;
             for (auto& [_, subprogram] : programs) {
                 if (is_subprogram(subprogram)) {
+                    const std::string fwd_c_id = !subprogram.sanitized_program_name.empty()
+                                                     ? subprogram.sanitized_program_name
+                                                     : subprogram.program_name.c_identifier();
                     output_stream << "static uint64_t" << std::endl;
-                    output_stream << subprogram.program_name.c_identifier()
+                    output_stream << fwd_c_id
                                   << "(uint64_t r1, uint64_t r2, uint64_t r3, uint64_t r4, uint64_t r5, uint64_t r10, "
                                      "void* context, const program_runtime_context_t* runtime_context);"
                                   << std::endl;
@@ -2558,9 +2590,9 @@ bpf_code_generator::emit_c_code(std::ostream& output_stream)
         }
 
         // Emit the program and attach type GUID.
-        std::string program_type_name = program_name.c_identifier() + "_program_type_guid";
-        std::string attach_type_name = program_name.c_identifier() + "_attach_type_guid";
-        std::string program_info_hash_name = program_name.c_identifier() + "_program_info_hash";
+        std::string program_type_name = prog_c_id + "_program_type_guid";
+        std::string attach_type_name = prog_c_id + "_attach_type_guid";
+        std::string program_info_hash_name = prog_c_id + "_program_info_hash";
 
         auto guid_declaration =
             std::format("static GUID {} = {};", program_type_name, format_guid(&program.program_type, false));
@@ -2599,7 +2631,7 @@ bpf_code_generator::emit_c_code(std::ostream& output_stream)
 
         if (program.referenced_map_indices.size() > 0) {
             // Emit the array for the maps used.
-            std::string map_array_name = program_name.c_identifier() + "_maps";
+            std::string map_array_name = prog_c_id + "_maps";
             output_stream << std::format("static uint16_t {}[] = {{\n", map_array_name);
             for (const auto& map_index : program.referenced_map_indices) {
                 output_stream << INDENT << std::to_string(map_index) << "," << std::endl;
@@ -2625,7 +2657,7 @@ bpf_code_generator::emit_c_code(std::ostream& output_stream)
         output_stream << "#pragma code_seg(push, " << program.pe_section_name.quoted() << ")" << std::endl;
         output_stream << std::format(
                              "static uint64_t\n{}(void* context, const program_runtime_context_t* runtime_context)",
-                             program_name.c_identifier())
+                             prog_c_id)
                       << std::endl;
         output_stream << prolog_line_info << "{" << std::endl;
 
@@ -2727,20 +2759,22 @@ bpf_code_generator::emit_c_code(std::ostream& output_stream)
                 }
                 btf_resolved_function_count = btf_resolved_function_indices.size();
             }
-            auto map_array_name = map_count ? (program_name.c_identifier() + "_maps") : "NULL";
-            auto helper_array_name = helper_count ? (program_name.c_identifier() + "_helpers") : "NULL";
+            const std::string prog_c_id = !program.sanitized_program_name.empty() ? program.sanitized_program_name
+                                                                                  : program_name.c_identifier();
+            auto map_array_name = map_count ? (prog_c_id + "_maps") : "NULL";
+            auto helper_array_name = helper_count ? (prog_c_id + "_helpers") : "NULL";
             auto btf_array_name =
-                btf_resolved_function_count ? (program_name.c_identifier() + "_btf_resolved_functions") : "NULL";
-            auto program_type_guid_name = program_name.c_identifier() + "_program_type_guid";
-            auto attach_type_guid_name = program_name.c_identifier() + "_attach_type_guid";
-            auto program_info_hash_name = program_name.c_identifier() + "_program_info_hash";
+                btf_resolved_function_count ? (prog_c_id + "_btf_resolved_functions") : "NULL";
+            auto program_type_guid_name = prog_c_id + "_program_type_guid";
+            auto attach_type_guid_name = prog_c_id + "_attach_type_guid";
+            auto program_info_hash_name = prog_c_id + "_program_info_hash";
             output_stream << INDENT "{" << std::endl;
             output_stream << INDENT INDENT << "0," << std::endl;
             output_stream << INDENT INDENT "{" << EBPF_NATIVE_PROGRAM_ENTRY_CURRENT_VERSION << ", "
                           << EBPF_NATIVE_PROGRAM_ENTRY_CURRENT_VERSION_SIZE << ", "
                           << EBPF_NATIVE_PROGRAM_ENTRY_CURRENT_VERSION_TOTAL_SIZE << "},"
                           << " // Version header." << std::endl;
-            output_stream << INDENT INDENT << program_name.c_identifier() << "," << std::endl;
+            output_stream << INDENT INDENT << prog_c_id << "," << std::endl;
             output_stream << INDENT INDENT << program.pe_section_name.quoted() << "," << std::endl;
             output_stream << INDENT INDENT << program.elf_section_name.quoted() << "," << std::endl;
             output_stream << INDENT INDENT << program_name.quoted() << "," << std::endl;
@@ -2902,18 +2936,45 @@ void
 bpf_code_generator::set_pe_section_name(
     _Inout_ bpf_code_generator_program& program, const bpf_code_generator::unsafe_string& elf_section_name)
 {
-    if (elf_section_name.length() <= 8) {
+    const std::string raw_name = elf_section_name.raw();
+    if (auto existing = _elf_to_pe_section_name.find(raw_name); existing != _elf_to_pe_section_name.end()) {
+        program.pe_section_name = existing->second;
+        return;
+    }
+
+    auto is_safe_pe_name = [](const std::string& candidate) {
+        if (candidate.empty() || candidate.length() > 8) {
+            return false;
+        }
+        for (unsigned char ch : candidate) {
+            if (ch < 0x20 || ch >= 0x7f || ch == '"' || ch == '\\') {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    if (is_safe_pe_name(raw_name) && !_used_pe_section_names.contains(raw_name)) {
+        _elf_to_pe_section_name.emplace(raw_name, raw_name);
+        _used_pe_section_names.insert(raw_name);
         program.pe_section_name = elf_section_name;
         return;
     }
 
-    // Name is too long for PE, so generate a short name.
-    // Subtract 3 so there is space for the tilde, the last counter digit,
-    // and a null terminator.
-    pe_section_name_counter++;
-    char shortname[9];
-    int prefix_length = sizeof(shortname) - 3 - (int)(log10(pe_section_name_counter));
-    strncpy_s(shortname, sizeof(shortname), elf_section_name.raw().c_str(), prefix_length);
-    sprintf_s(shortname + prefix_length, sizeof(shortname) - prefix_length, "~%d", pe_section_name_counter);
-    program.pe_section_name = shortname;
+    // Generate a unique <= 8-character short PE section name "<prefix>~<counter>".
+    // Bound counter strictly below 10,000,000 so "~<counter>" never exceeds 8 bytes.
+    const std::string prefix_src = elf_section_name.c_identifier();
+    constexpr int max_pe_counter = 9999999;
+    while (pe_section_name_counter < max_pe_counter) {
+        pe_section_name_counter++;
+        std::string suffix = "~" + std::to_string(pe_section_name_counter);
+        size_t max_prefix = (suffix.size() < 8) ? (8 - suffix.size()) : 0;
+        std::string candidate = prefix_src.substr(0, max_prefix) + suffix;
+        if (_used_pe_section_names.insert(candidate).second) {
+            _elf_to_pe_section_name.emplace(raw_name, candidate);
+            program.pe_section_name = candidate;
+            return;
+        }
+    }
+    throw bpf_code_generator_exception("too many PE section names");
 }

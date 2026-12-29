@@ -8,6 +8,9 @@
 #include "test_helpers.h"
 #include "watchdog.h"
 
+#include <cstdlib>
+#include <cstring>
+
 extern "C"
 {
 #include "ubpf.h"
@@ -519,4 +522,161 @@ TEST_CASE("invalid ELF stream", "[raw_bpf_code_gen][negative]")
     } catch (const std::runtime_error& ex) {
         REQUIRE(ex.what() == std::string("can't process ELF file test"));
     }
+}
+
+static std::string
+_hex_to_bytes_bug09(const char* hex)
+{
+    std::string bytes;
+    const size_t length = strlen(hex);
+    REQUIRE((length % 2) == 0);
+    bytes.reserve(length / 2);
+    for (size_t i = 0; i < length; i += 2) {
+        char pair[3] = {hex[i], hex[i + 1], '\0'};
+        bytes.push_back(static_cast<char>(std::strtoul(pair, nullptr, 16)));
+    }
+    return bytes;
+}
+
+TEST_CASE("unsafe_string::c_identifier sanitizes keywords, leading digits, and reserved names", "[raw_bpf_code_gen]")
+{
+    REQUIRE(bpf_code_generator::unsafe_string("return").c_identifier() == "bpf_return");
+    REQUIRE(bpf_code_generator::unsafe_string("0foo").c_identifier() == "bpf_0foo");
+    REQUIRE(bpf_code_generator::unsafe_string("_get_programs").c_identifier() == "bpf__get_programs");
+    REQUIRE(bpf_code_generator::unsafe_string("stack").c_identifier() == "bpf_stack");
+    REQUIRE(bpf_code_generator::unsafe_string("r0").c_identifier() == "bpf_r0");
+    REQUIRE(bpf_code_generator::unsafe_string("").c_identifier() == "bpf_");
+    REQUIRE(bpf_code_generator::unsafe_string("valid_prog").c_identifier() == "valid_prog");
+
+    const std::vector<ebpf_inst> simple_prog = {
+        {EBPF_OP_MOV64_IMM, BPF_REG_0, 0, 0, 42},
+        {EBPF_OP_EXIT, 0, 0, 0, 0},
+    };
+
+    // Leading-digit module/program name (ADV-CODEGEN-25 / ADV-CODEGEN-29).
+    bpf_code_generator digit_code("0foo", simple_prog);
+    std::ostringstream digit_output;
+    digit_code.emit_c_code(digit_output);
+    const std::string digit_c = digit_output.str();
+    REQUIRE(digit_c.find("bpf_0foo(void* context,") != std::string::npos);
+    REQUIRE(digit_c.find("metadata_table_t bpf_0foo_metadata_table") != std::string::npos);
+
+    // Keyword program name (ADV-CODEGEN-24).
+    bpf_code_generator keyword_code("return", simple_prog);
+    std::ostringstream keyword_output;
+    keyword_code.emit_c_code(keyword_output);
+    const std::string keyword_c = keyword_output.str();
+    REQUIRE(keyword_c.find("bpf_return(void* context,") != std::string::npos);
+
+    // Runtime symbol shadowing (ADV-CODEGEN-27).
+    bpf_code_generator shadow_code("_get_programs", simple_prog);
+    std::ostringstream shadow_output;
+    shadow_code.emit_c_code(shadow_output);
+    const std::string shadow_c = shadow_output.str();
+    REQUIRE(shadow_c.find("bpf__get_programs(void* context,") != std::string::npos);
+}
+
+TEST_CASE("Distinct ELF programs deduplicate C identifiers and PE short section names", "[raw_bpf_code_gen]")
+{
+    const GUID zero_guid = {};
+    ebpf_program_info_t empty_info = {};
+    uint8_t prog_bytes[16] = {
+        0xb7, 0x00, 0x00, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+
+    // Case 1 (ADV-CODEGEN-26): distinct ELF programs "foo-bar" and "foo_bar".
+    const std::string collision_elf = _hex_to_bytes_bug09(
+        "7f454c460201010000000000000000000100f700010000000000000000000000"
+        "0000000000000000e00000000000000000000000400000000000400006000100"
+        "002e7368737472746162002e737472746162002e73796d746162007365635f61"
+        "007365635f620000666f6f2d62617200666f6f5f626172000000000000000000"
+        "0000000000000000000000000000000001000000120004000000000000000000"
+        "1000000000000000090000001200050000000000000000001000000000000000"
+        "b70000002a0000009500000000000000b70000002a0000009500000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0100000003000000000000000000000000000000000000004000000000000000"
+        "2700000000000000000000000000000001000000000000000000000000000000"
+        "0b00000003000000000000000000000000000000000000006700000000000000"
+        "1100000000000000000000000000000001000000000000000000000000000000"
+        "1300000002000000000000000000000000000000000000007800000000000000"
+        "4800000000000000020000000100000008000000000000001800000000000000"
+        "1b0000000100000006000000000000000000000000000000c000000000000000"
+        "1000000000000000000000000000000008000000000000000000000000000000"
+        "210000000100000006000000000000000000000000000000d000000000000000"
+        "1000000000000000000000000000000008000000000000000000000000000000");
+
+    std::istringstream collision_stream(collision_elf, std::ios::binary);
+    bpf_code_generator collision_gen(collision_stream, "adv_prog");
+
+    ebpf_api_program_info_t prog_b = {};
+    prog_b.section_name = "sec_b";
+    prog_b.program_name = "foo_bar";
+    prog_b.raw_data_size = sizeof(prog_bytes);
+    prog_b.raw_data = reinterpret_cast<char*>(prog_bytes);
+
+    ebpf_api_program_info_t prog_a = {};
+    prog_a.next = &prog_b;
+    prog_a.section_name = "sec_a";
+    prog_a.program_name = "foo-bar";
+    prog_a.raw_data_size = sizeof(prog_bytes);
+    prog_a.raw_data = reinterpret_cast<char*>(prog_bytes);
+
+    collision_gen.parse(&prog_a, &empty_info, zero_guid, zero_guid, "none", &prog_a);
+    collision_gen.parse(&prog_b, &empty_info, zero_guid, zero_guid, "none", &prog_a);
+    std::ostringstream collision_out;
+    collision_gen.emit_c_code(collision_out);
+    const std::string collision_c = collision_out.str();
+
+    REQUIRE(collision_c.find("foo_bar(void* context,") != std::string::npos);
+    REQUIRE(collision_c.find("foo_bar_1(void* context,") != std::string::npos);
+    REQUIRE(collision_c.find("\"foo-bar\"") != std::string::npos);
+    REQUIRE(collision_c.find("\"foo_bar\"") != std::string::npos);
+
+    // Case 2 (ADV-CODEGEN-28): PE 8-char short section collision "abcdef~1" vs "abcdefghi".
+    const std::string pe_elf = _hex_to_bytes_bug09(
+        "7f454c460201010000000000000000000100f700010000000000000000000000"
+        "0000000000000000f00000000000000000000000400000000000400006000100"
+        "002e7368737472746162002e737472746162002e73796d746162006162636465"
+        "667e3100616263646566676869000070726f675f6f6e650070726f675f74776f"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0100000012000400000000000000000010000000000000000a00000012000500"
+        "00000000000000001000000000000000b70000002a0000009500000000000000"
+        "b70000002a000000950000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000001000000030000000000000000000000"
+        "000000000000000040000000000000002e000000000000000000000000000000"
+        "010000000000000000000000000000000b000000030000000000000000000000"
+        "00000000000000006e0000000000000013000000000000000000000000000000"
+        "0100000000000000000000000000000013000000020000000000000000000000"
+        "0000000000000000880000000000000048000000000000000200000001000000"
+        "080000000000000018000000000000001b000000010000000600000000000000"
+        "0000000000000000d00000000000000010000000000000000000000000000000"
+        "0800000000000000000000000000000024000000010000000600000000000000"
+        "0000000000000000e00000000000000010000000000000000000000000000000"
+        "08000000000000000000000000000000");
+
+    std::istringstream pe_stream(pe_elf, std::ios::binary);
+    bpf_code_generator pe_gen(pe_stream, "adv_prog");
+
+    ebpf_api_program_info_t pe_two = {};
+    pe_two.section_name = "abcdefghi";
+    pe_two.program_name = "prog_two";
+    pe_two.raw_data_size = sizeof(prog_bytes);
+    pe_two.raw_data = reinterpret_cast<char*>(prog_bytes);
+
+    ebpf_api_program_info_t pe_one = {};
+    pe_one.next = &pe_two;
+    pe_one.section_name = "abcdef~1";
+    pe_one.program_name = "prog_one";
+    pe_one.raw_data_size = sizeof(prog_bytes);
+    pe_one.raw_data = reinterpret_cast<char*>(prog_bytes);
+
+    pe_gen.parse(&pe_one, &empty_info, zero_guid, zero_guid, "none", &pe_one);
+    pe_gen.parse(&pe_two, &empty_info, zero_guid, zero_guid, "none", &pe_one);
+    std::ostringstream pe_out;
+    pe_gen.emit_c_code(pe_out);
+    const std::string pe_c = pe_out.str();
+
+    REQUIRE(pe_c.find("#pragma code_seg(push, \"abcdef~1\")") != std::string::npos);
+    REQUIRE(pe_c.find("#pragma code_seg(push, \"abcdef~2\")") != std::string::npos);
 }

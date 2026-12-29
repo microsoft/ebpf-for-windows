@@ -51,12 +51,30 @@ class bpf_code_generator
         std::string
         c_identifier() const
         {
+            static const std::set<std::string> reserved_identifiers = {
+                "alignas", "alignof", "asm", "auto", "bool", "break", "case", "char", "class", "const", "constexpr",
+                "continue", "default", "delete", "do", "double", "else", "enum", "extern", "false", "float", "for",
+                "goto", "if", "inline", "int", "long", "namespace", "new", "nullptr", "operator", "private",
+                "protected", "public", "register", "restrict", "return", "short", "signed", "sizeof", "static",
+                "static_assert", "struct", "switch", "template", "this", "thread_local", "throw", "true", "try",
+                "typedef", "typeof", "typeof_unqual", "union", "unsigned", "virtual", "void", "volatile", "wchar_t",
+                "while", "_Alignas", "_Alignof", "_Atomic", "_BitInt", "_Bool", "_Complex", "_Decimal128",
+                "_Decimal32", "_Decimal64", "_Generic", "_Imaginary", "_Noreturn", "_Static_assert", "_Thread_local",
+                "_elf_hash", "_get_global_variable_sections", "_get_hash", "_get_map_initial_values", "_get_maps",
+                "_get_programs", "_get_version", "_global_variable_sections", "_map_initial_values_array", "_maps",
+                "_programs", "_array_key", "context", "main", "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8",
+                "r9", "r10", "runtime_context", "stack", "swap16", "swap32", "swap64",
+            };
             std::string safe = unsafe;
             for (auto& c : safe) {
-                // Replace all extended ascii characters and all non-alphanumeric characters with _.
-                if (c < 0 || !isalnum(c)) {
+                unsigned char uc = static_cast<unsigned char>(c);
+                // Replace all non-ASCII and non-alphanumeric characters with _.
+                if (!((uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= 'Z') || (uc >= '0' && uc <= '9'))) {
                     c = '_';
                 }
+            }
+            if (safe.empty() || (safe[0] >= '0' && safe[0] <= '9') || reserved_identifiers.contains(safe)) {
+                safe = "bpf_" + safe;
             }
             return safe;
         }
@@ -355,6 +373,7 @@ class bpf_code_generator
         std::string label;
         std::vector<std::string> lines;
         unsafe_string relocation;
+        std::string call_target_c_name;
     } output_instruction_t;
 
     typedef struct _line_info
@@ -391,6 +410,7 @@ class bpf_code_generator
         unsafe_string pe_section_name;
         size_t offset_in_section{0}; // Byte offset of program in section.
         unsafe_string program_name;
+        std::string sanitized_program_name;
         GUID program_type = {0};
         GUID expected_attach_type = {0};
         std::optional<std::vector<uint8_t>> program_info_hash;
@@ -582,6 +602,8 @@ class bpf_code_generator
     get_maximum_call_depth(const unsafe_string& entry_name) const;
 
     int pe_section_name_counter{};
+    std::map<std::string, std::string> _elf_to_pe_section_name;
+    std::set<std::string> _used_pe_section_names;
     std::map<unsafe_string, bpf_code_generator_program> programs;
     ELFIO::elfio reader;
     std::map<unsafe_string, map_info_t> map_definitions;
