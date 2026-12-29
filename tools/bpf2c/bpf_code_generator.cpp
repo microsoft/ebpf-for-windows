@@ -283,7 +283,7 @@ bpf_code_generator::bpf_code_generator(
     std::istream& stream,
     const bpf_code_generator::unsafe_string& file_name,
     const std::optional<std::vector<uint8_t>>& elf_file_hash)
-    : c_name(file_name), path(path), elf_file_hash(elf_file_hash)
+    : c_name(file_name), path(), elf_file_hash(elf_file_hash)
 {
     if (!reader.load(stream)) {
         throw bpf_code_generator_exception("can't process ELF file " + file_name);
