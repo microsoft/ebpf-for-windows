@@ -17,6 +17,9 @@
 .PARAMETER VMPath
     The path where the VMs will be created. Default is C:\vms.
 
+.PARAMETER VMName
+    The VM name. Default is runner_vm. Additional images use suffixes _1, _2, and so on.
+
 .PARAMETER WorkingDirectory
     The host working directory containing signed drivers and used for VM configuration. Default is C:\work.
 
@@ -43,7 +46,8 @@ param(
     [Parameter(Mandatory=$False)][string]$VMSwitchName='VMInternalSwitch',
     [Parameter(Mandatory=$False)][string]$VMCpuCount=4,
     [Parameter(Mandatory=$False)][string]$VMMemory=4096MB,
-    [Parameter(Mandatory=$False)][bool]$RebootVM=$True
+    [Parameter(Mandatory=$False)][bool]$RebootVM=$True,
+    [Parameter(Mandatory=$False)][ValidateNotNullOrEmpty()][string]$VMName='runner_vm'
 )
 
 $ErrorActionPreference = "Stop"
@@ -60,7 +64,7 @@ Create-DirectoryIfNotExists -Path $VMPath
 Create-VMSwitchIfNeeded -SwitchName $VMSwitchName -SwitchType 'Internal'
 
 # Unzip any VHD files, if needed, and get the list of VHDs to create VMs from.
-$vhds = Prepare-VhdFiles -InputDirectory $BaseVhdDirPath
+$vhds = @(Prepare-VhdFiles -InputDirectory $BaseVhdDirPath)
 $vhdDebugString = $vhds | Out-String
 
 # Build list of signed binaries to copy to the VM.
@@ -99,17 +103,18 @@ if ($signedBinariesToCopy.Count -gt 0) {
 }
 
 # Process VM creation and setup.
-foreach ($vhd in $vhds) {
+for ($i = 0; $i -lt $vhds.Count; $i++) {
+    $vhd = $vhds[$i]
+    $currentVMName = $VMName
+    if ($i -gt 0) {
+        $currentVMName += "_$i"
+    }
     try {
         Write-Log "Creating VM from VHD: $vhd"
-        $vmName = "runner_vm"
-        if ($i -gt 0) {
-            $vmName += "_$i"
-        }
-        $outVMPath = Join-Path -Path $VMPath -ChildPath $VMName
+        $outVMPath = Join-Path -Path $VMPath -ChildPath $currentVMName
 
         Create-VM `
-            -VmName $vmName `
+            -VmName $currentVMName `
             -VhdPath $vhd `
             -VmStoragePath $outVMPath `
             -VMMemory $VMMemory `
@@ -117,15 +122,15 @@ foreach ($vhd in $vhds) {
             -VMSwitchName $VMSwitchName
 
         Initialize-VM `
-            -VmName $vmName `
+            -VmName $currentVMName `
             -VMCpuCount $VMCpuCount `
             -FilesToCopy $signedBinariesToCopy `
             -RebootVM $RebootVM
 
-        Write-Log "VM $vmName created successfully"
+        Write-Log "VM $currentVMName created successfully"
     } catch {
-        Write-Log "Failed to create VM $vmName with error $_"
-        throw "Failed to create VM $vmName with error $_"
+        Write-Log "Failed to create VM $currentVMName with error $_"
+        throw "Failed to create VM $currentVMName with error $_"
     }
 }
 

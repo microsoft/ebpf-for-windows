@@ -20,10 +20,16 @@
     },
     {
       "matchManagers": ["git-submodules"],
+      "matchDepNames": ["external/Catch2"],
+      "groupName": "catch2"
+    },
+    {
+      "matchManagers": ["git-submodules"],
       "matchDepNames": [
         "external/**",
         "tests/external/**",
-        "!external/ebpf-verifier"
+        "!external/ebpf-verifier",
+        "!external/Catch2"
       ],
       "groupName": "git-submodules"
     },

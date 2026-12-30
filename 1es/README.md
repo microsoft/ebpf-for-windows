@@ -36,6 +36,10 @@ utilize. It is used by `Setup.ps1`.
 - `scripts\config_test_vm.psm1` - This holds some common helper functions that the runtime tests
 also utilize, focusing on functionality related to the inner VM. It is used by `Setup.ps1`
 
+`Setup.ps1` accepts an optional `-VMName` parameter, which defaults to `runner_vm`.
+For example, use `-VMName 'ebpf-test'` to create a VM with a custom name. When multiple
+images are provided, subsequent VMs use numeric suffixes (`ebpf-test_1`, `ebpf-test_2`, and so on).
+
 ## Creating a New Image
 The following steps can be used to onboard a new test image:
 - Create a new azure storage blob container within the `ebpfcicdstorage` storage account.
