@@ -542,6 +542,7 @@ _ebpf_native_clean_up_maps(
             // Map should only be unpinned if this is a failure case, and the map
             // was created and pinned while loading the native module.
             if (map->pin_path.value && map->pinned && !map->reused) {
+                // Use the handle to find the map's namespace and avoid unpinning a different map at the same path.
                 ebpf_result_t result = ebpf_core_delete_pinning_if_matches(map->handle, &map->pin_path);
                 if (result != EBPF_SUCCESS && result != EBPF_KEY_NOT_FOUND) {
                     EBPF_LOG_MESSAGE_ERROR(

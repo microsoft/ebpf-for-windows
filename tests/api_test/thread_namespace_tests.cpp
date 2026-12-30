@@ -1245,7 +1245,7 @@ TEST_CASE(
     REQUIRE(length > 0);
     REQUIRE(length < module_path.size());
     auto directory = std::filesystem::path(module_path.data()).parent_path();
-    auto script = directory / "thread_namespace_dll_lifetime.ps1";
+    auto script = directory / "test_thread_namespace_reset_on_dll_reload.ps1";
     auto sdk = directory / "ebpfapi.dll";
     std::wstring command = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" +
                            script.wstring() + L"\" -SdkDll \"" + sdk.wstring() +

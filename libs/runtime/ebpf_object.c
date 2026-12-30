@@ -203,9 +203,7 @@ ebpf_object_initialize(
 {
     ebpf_result_t result;
 
-    if (namespace_id == NULL) {
-        return EBPF_INVALID_ARGUMENT;
-    }
+    ebpf_assert(namespace_id != NULL);
 
     EBPF_LOG_MESSAGE_POINTER_ENUM(
         EBPF_TRACELOG_LEVEL_VERBOSE, EBPF_TRACELOG_KEYWORD_BASE, "eBPF object initialized", object, object_type);
@@ -411,10 +409,6 @@ _Must_inspect_result_ ebpf_result_t
 ebpf_object_get_next_id(
     _In_ const GUID* namespace_id, ebpf_id_t start_id, ebpf_object_type_t object_type, _Out_ ebpf_id_t* next_id)
 {
-    if (namespace_id == NULL) {
-        return EBPF_INVALID_ARGUMENT;
-    }
-
     // TODO: https://github.com/microsoft/ebpf-for-windows/issues/2985
     // Switch this to a data structure that supports sorted iteration.
     ebpf_id_entry_t* entry = NULL;
@@ -528,10 +522,6 @@ ebpf_object_reference_by_id(
     ebpf_id_entry_t* entry = NULL;
     ebpf_core_object_t* found_object = NULL;
     *object = NULL;
-
-    if (namespace_id == NULL) {
-        return EBPF_INVALID_ARGUMENT;
-    }
 
     result = ebpf_hash_table_find(_ebpf_id_table, (const uint8_t*)&id, (uint8_t**)&entry);
     if (result != EBPF_SUCCESS) {

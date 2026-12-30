@@ -1350,9 +1350,7 @@ ebpf_program_create(
 {
     EBPF_LOG_ENTRY();
     *program = NULL;
-    if (namespace_id == NULL) {
-        EBPF_RETURN_RESULT(EBPF_INVALID_ARGUMENT);
-    }
+    ebpf_assert(namespace_id != NULL);
     ebpf_result_t retval;
     ebpf_program_t* local_program = NULL;
     cxplat_utf8_string_t local_program_name = {NULL, 0};

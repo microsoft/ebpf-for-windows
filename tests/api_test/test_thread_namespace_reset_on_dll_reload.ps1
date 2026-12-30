@@ -1,6 +1,32 @@
 # Copyright (c) eBPF for Windows contributors
 # SPDX-License-Identifier: MIT
 
+<#
+.SYNOPSIS
+Tests per-thread namespace reset after a complete ebpfapi.dll unload and reload.
+
+.DESCRIPTION
+Invoked by api_test.exe in a separate PowerShell process. The parent keeps a map
+pinned in namespace A and checks this process's exit code. Its own SDK DLL stays
+loaded; this child loads the SDK dynamically so it can fully unload and reload it.
+
+The embedded C# helper selects namespace B on its main thread. A worker checks
+that it starts in GUID_NULL, selects namespace A, and waits in managed C# code
+after its SDK call returns. While neither thread is executing an SDK call, the
+main thread unloads and reloads the DLL and refreshes its function delegates.
+
+Both surviving threads must now select GUID_NULL. The worker verifies that the
+default namespace cannot open A's pin, then reselects A, opens the surviving map,
+and closes the returned fd. This checks that DLL reload resets thread selection
+without changing the namespace ownership of the parent's pinned map.
+
+.PARAMETER SdkDll
+Path to the ebpfapi.dll to load, unload, and reload.
+
+.PARAMETER PinPath
+Existing map pin created by the parent test in namespace A.
+#>
+
 param(
     [Parameter(Mandatory = $true)][string]$SdkDll,
     [Parameter(Mandatory = $true)][string]$PinPath

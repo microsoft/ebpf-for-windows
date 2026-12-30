@@ -497,6 +497,7 @@ _get_map_program_type(_In_ const ebpf_core_object_t* object)
 typedef struct _ebpf_map_metadata_table_properties
 {
     ebpf_result_t (*create_map)(
+        _In_ const GUID* namespace_id,
         _In_ const ebpf_map_definition_in_memory_t* map_definition,
         ebpf_handle_t inner_map_handle,
         _Outptr_ ebpf_core_map_t** map);
@@ -641,10 +642,12 @@ Done:
 
 static ebpf_result_t
 _create_array_map(
+    _In_ const GUID* namespace_id,
     _In_ const ebpf_map_definition_in_memory_t* map_definition,
     ebpf_handle_t inner_map_handle,
     _Outptr_ ebpf_core_map_t** map)
 {
+    UNREFERENCED_PARAMETER(namespace_id);
     if (inner_map_handle != ebpf_handle_invalid) {
         return EBPF_INVALID_ARGUMENT;
     }
@@ -825,6 +828,8 @@ _associate_inner_map(
     }
 
     if (memcmp(namespace_id, &inner_map_template_object->namespace_id, sizeof(GUID)) != 0) {
+        EBPF_LOG_MESSAGE(
+            EBPF_TRACELOG_LEVEL_ERROR, EBPF_TRACELOG_KEYWORD_MAP, "Namespace GUIDs of the two maps do not match.");
         result = EBPF_INVALID_ARGUMENT;
         goto Exit;
     }
@@ -876,6 +881,7 @@ _delete_object_array_map(_Inout_ _Post_invalid_ ebpf_core_map_t* map, ebpf_objec
 
 static ebpf_result_t
 _create_object_array_map(
+    _In_ const GUID* namespace_id,
     _Inout_ const ebpf_map_definition_in_memory_t* map_definition,
     ebpf_handle_t inner_map_handle,
     _Outptr_ ebpf_core_map_t** map)
@@ -899,7 +905,12 @@ _create_object_array_map(
         goto Exit;
     }
 
-    UNREFERENCED_PARAMETER(inner_map_handle);
+    ebpf_core_object_map_t* object_map = EBPF_FROM_FIELD(ebpf_core_object_map_t, core_map, local_map);
+    result = _associate_inner_map(namespace_id, object_map, inner_map_handle);
+    if (result != EBPF_SUCCESS) {
+        goto Exit;
+    }
+
     *map = local_map;
     local_map = NULL;
 
@@ -1278,10 +1289,12 @@ Done:
 
 static ebpf_result_t
 _create_hash_map(
+    _In_ const GUID* namespace_id,
     _In_ const ebpf_map_definition_in_memory_t* map_definition,
     ebpf_handle_t inner_map_handle,
     _Outptr_ ebpf_core_map_t** map)
 {
+    UNREFERENCED_PARAMETER(namespace_id);
     if (inner_map_handle != ebpf_handle_invalid) {
         return EBPF_INVALID_ARGUMENT;
     }
@@ -1347,6 +1360,7 @@ _delete_object_hash_map(_In_ _Post_invalid_ ebpf_core_map_t* map)
 
 static ebpf_result_t
 _create_object_hash_map(
+    _In_ const GUID* namespace_id,
     _In_ const ebpf_map_definition_in_memory_t* map_definition,
     ebpf_handle_t inner_map_handle,
     _Outptr_ ebpf_core_map_t** map)
@@ -1379,7 +1393,11 @@ _create_object_hash_map(
         goto Exit;
     }
 
-    UNREFERENCED_PARAMETER(inner_map_handle);
+    ebpf_core_object_map_t* object_map = EBPF_FROM_FIELD(ebpf_core_object_map_t, core_map, local_map);
+    result = _associate_inner_map(namespace_id, object_map, inner_map_handle);
+    if (result != EBPF_SUCCESS) {
+        goto Exit;
+    }
 
     *map = local_map;
     local_map = NULL;
@@ -1618,6 +1636,7 @@ _lru_hash_table_notification(
 
 static ebpf_result_t
 _create_lru_hash_map(
+    _In_ const GUID* namespace_id,
     _In_ const ebpf_map_definition_in_memory_t* map_definition,
     ebpf_handle_t inner_map_handle,
     _Outptr_ ebpf_core_map_t** map)
@@ -1630,6 +1649,7 @@ _create_lru_hash_map(
 
     EBPF_LOG_ENTRY();
 
+    UNREFERENCED_PARAMETER(namespace_id);
     if (inner_map_handle != ebpf_handle_invalid) {
         retval = EBPF_INVALID_ARGUMENT;
         goto Exit;
@@ -2193,6 +2213,7 @@ _lpm_extract(_In_ const uint8_t* value, _Outptr_ const uint8_t** data, _Out_ siz
 
 static ebpf_result_t
 _create_lpm_map(
+    _In_ const GUID* namespace_id,
     _In_ const ebpf_map_definition_in_memory_t* map_definition,
     ebpf_handle_t inner_map_handle,
     _Outptr_ ebpf_core_map_t** map)
@@ -2209,6 +2230,7 @@ _create_lpm_map(
 
     EBPF_LOG_ENTRY();
 
+    UNREFERENCED_PARAMETER(namespace_id);
     *map = NULL;
 
     if (inner_map_handle != ebpf_handle_invalid) {
@@ -2370,11 +2392,13 @@ _next_lpm_map_key_and_value(
 
 static ebpf_result_t
 _create_queue_map(
+    _In_ const GUID* namespace_id,
     _In_ const ebpf_map_definition_in_memory_t* map_definition,
     ebpf_handle_t inner_map_handle,
     _Outptr_ ebpf_core_map_t** map)
 {
     ebpf_result_t result;
+    UNREFERENCED_PARAMETER(namespace_id);
     if (inner_map_handle != ebpf_handle_invalid || map_definition->key_size != 0) {
         return EBPF_INVALID_ARGUMENT;
     }
@@ -2398,11 +2422,13 @@ _create_queue_map(
 
 static ebpf_result_t
 _create_stack_map(
+    _In_ const GUID* namespace_id,
     _In_ const ebpf_map_definition_in_memory_t* map_definition,
     ebpf_handle_t inner_map_handle,
     _Outptr_ ebpf_core_map_t** map)
 {
     ebpf_result_t result;
+    UNREFERENCED_PARAMETER(namespace_id);
     if (inner_map_handle != ebpf_handle_invalid || map_definition->key_size != 0) {
         return EBPF_INVALID_ARGUMENT;
     }
@@ -2991,6 +3017,7 @@ _delete_ring_buffer_map(_In_ _Post_invalid_ ebpf_core_map_t* map)
 
 static ebpf_result_t
 _create_ring_buffer_map(
+    _In_ const GUID* namespace_id,
     _In_ const ebpf_map_definition_in_memory_t* map_definition,
     ebpf_handle_t inner_map_handle,
     _Outptr_ ebpf_core_map_t** map)
@@ -3001,6 +3028,7 @@ _create_ring_buffer_map(
 
     EBPF_LOG_ENTRY();
 
+    UNREFERENCED_PARAMETER(namespace_id);
     *map = NULL;
 
     if (inner_map_handle != ebpf_handle_invalid || map_definition->key_size != 0) {
@@ -3284,6 +3312,7 @@ _delete_perf_event_array_map(_In_ _Post_invalid_ ebpf_core_map_t* map)
 
 static ebpf_result_t
 _create_perf_event_array_map(
+    _In_ const GUID* namespace_id,
     _In_ const ebpf_map_definition_in_memory_t* map_definition,
     ebpf_handle_t inner_map_handle,
     _Outptr_ ebpf_core_map_t** map)
@@ -3294,6 +3323,7 @@ _create_perf_event_array_map(
 
     EBPF_LOG_ENTRY();
 
+    UNREFERENCED_PARAMETER(namespace_id);
     *map = NULL;
 
     if (inner_map_handle != ebpf_handle_invalid) {
@@ -3910,7 +3940,7 @@ ebpf_map_create(
         goto Exit;
     }
 
-    result = properties->create_map(&local_map_definition, inner_map_handle, &local_map);
+    result = properties->create_map(namespace_id, &local_map_definition, inner_map_handle, &local_map);
     if (result != EBPF_SUCCESS) {
         goto Exit;
     }
@@ -3919,14 +3949,6 @@ ebpf_map_create(
 Initialize:
     local_map->original_value_size = ebpf_map_definition->value_size;
     local_map->properties = properties;
-
-    if (type == BPF_MAP_TYPE_ARRAY_OF_MAPS || type == BPF_MAP_TYPE_HASH_OF_MAPS) {
-        result = _associate_inner_map(
-            namespace_id, EBPF_FROM_FIELD(ebpf_core_object_map_t, core_map, local_map), inner_map_handle);
-        if (result != EBPF_SUCCESS) {
-            goto Exit;
-        }
-    }
 
     result = ebpf_duplicate_utf8_string(&local_map->name, map_name);
     if (result != EBPF_SUCCESS) {
