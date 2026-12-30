@@ -25,13 +25,15 @@ The following must be installed in order to build this project:
     uses toolset `v143` with WDK `10.0.26100`. See [wdk.props](../wdk.props). Support for VS 2022 will be
     removed in a future release.
 
-Visual Studio will [prompt you to install](https://learn.microsoft.com/en-us/visualstudio/install/import-export-installation-configurations?view=vs-2019#use-a-configuration-file-to-automatically-install-missing-components) the necessary dependencies when opening the main solution file for the
+Visual Studio will [prompt you to install](https://learn.microsoft.com/en-us/visualstudio/install/import-export-installation-configurations?view=vs-2019#use-a-configuration-file-to-automatically-install-missing-components) the necessary Visual Studio components when opening the main solution file for the
 first time.
 1. Install [Clang for Windows 64-bit](https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/LLVM-18.1.8-win64.exe) (version **18.1.8**). The latest version of clang that ships with the Visual Studio installer does not support `bpf` as a target.
 1. CMake **4.2 or later** is required when building with Visual Studio 2026, as earlier versions do not support the `Visual Studio 18 2026` generator.
+1. Install the [NuGet CLI](https://learn.microsoft.com/en-us/nuget/install-nuget-client-tools) (`nuget.exe`), for example with `winget install Microsoft.NuGet`.
+1. Install [PowerShell 7](https://learn.microsoft.com/en-us/powershell/scripting/install/installing-powershell-on-windows), for example with `winget install Microsoft.PowerShell`. The build uses `pwsh.exe`.
 
-You should add the paths to `git.exe`, `cmake.exe` and `nuget.exe` to the Windows PATH environment variable after the software packages
- above have been installed.
+You should add the paths to `git.exe`, `cmake.exe`, `nuget.exe` and `pwsh.exe` to the Windows PATH environment variable after the software packages
+above have been installed. Restart the shell after updating PATH.
 
 **Alternative install steps to install Visual Studio and the required dependencies (for *basic* Visual Studio Community edition):**
 
@@ -49,8 +51,8 @@ You should add the paths to `git.exe`, `cmake.exe` and `nuget.exe` to the Window
    if ((get-filehash -Algorithm SHA256 $env:TEMP\Setup-DeveEnv.ps1).Hash -eq '6384A8BA507B8C1FB48AAE8BA298C7A79E3927BC92B3BFAB47552371208D8AEB') { &"$env:TEMP\Setup-DeveEnv.ps1" }
    ```
 
-   This installs Visual Studio 2026 by default. To set up a Visual Studio 2022 environment instead, pass
-   `-VisualStudioVersion 2022`:
+   This installs Visual Studio 2026 by default. Install PowerShell 7 separately as described above.
+   To set up a Visual Studio 2022 environment instead, pass `-VisualStudioVersion 2022`:
 
    ```ps
    &"$env:TEMP\Setup-DeveEnv.ps1" -VisualStudioVersion 2022

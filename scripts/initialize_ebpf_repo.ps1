@@ -125,7 +125,8 @@ function Remove-ArchitectureSpecificBuildDirectories {
     }
 }
 
-$hostArchitecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+# Qualify the framework type to avoid resolving a different RuntimeInformation type in Windows PowerShell.
+$hostArchitecture = [System.Runtime.InteropServices.RuntimeInformation, mscorlib]::OSArchitecture.ToString()
 if (!$SkipHostToolBootstrap -and $Architecture -ieq "ARM64" -and $hostArchitecture -ieq "x64") {
     Write-Host "Bootstrapping x64 bpf2c host tools before configuring the ARM64 target."
     Remove-ArchitectureSpecificBuildDirectories
