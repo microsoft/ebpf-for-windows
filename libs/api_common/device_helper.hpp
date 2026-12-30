@@ -36,6 +36,7 @@ initialize_sync_device_handle();
 _Must_inspect_result_ ebpf_result_t
 initialize_async_device_handle();
 
+// Close the current thread's synchronous driver handle, discarding its namespace selection.
 void
 clean_up_sync_device_handle();
 
@@ -47,6 +48,12 @@ get_sync_device_handle();
 
 ebpf_handle_t
 get_async_device_handle();
+
+ebpf_result_t
+set_thread_namespace(_In_ const GUID* namespace_id) noexcept;
+
+ebpf_result_t
+get_thread_namespace(_Out_ GUID* namespace_id) noexcept;
 
 typedef ebpf_result_t (*async_ioctl_completion_callback_t)(_Inout_opt_ void* completion_context);
 

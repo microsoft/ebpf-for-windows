@@ -72,7 +72,7 @@ bpf_link__unpin(struct bpf_link* link)
         return libbpf_err(-ENOENT);
     }
 
-    result = ebpf_object_unpin(link->pin_path);
+    result = ebpf_object_unpin_by_fd(link->fd, link->pin_path);
     if (result != EBPF_SUCCESS) {
         return libbpf_result_err(result);
     }

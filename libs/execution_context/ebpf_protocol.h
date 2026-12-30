@@ -55,6 +55,8 @@ typedef enum _ebpf_operation_id
     EBPF_OPERATION_RING_BUFFER_MAP_UNMAP_BUFFER,
     EBPF_OPERATION_EPOCH_SYNCHRONIZE,
     EBPF_OPERATION_LINK_SET_LEGACY_MODE,
+    EBPF_OPERATION_SET_NAMESPACE,
+    EBPF_OPERATION_GET_NAMESPACE,
 } ebpf_operation_id_t;
 
 static inline bool
@@ -94,6 +96,23 @@ typedef struct _ebpf_operation_header
     uint16_t length;
     ebpf_operation_id_t id;
 } ebpf_operation_header_t;
+
+typedef struct _ebpf_operation_set_namespace_request
+{
+    ebpf_operation_header_t header;
+    GUID namespace_id;
+} ebpf_operation_set_namespace_request_t;
+
+typedef struct _ebpf_operation_get_namespace_request
+{
+    ebpf_operation_header_t header;
+} ebpf_operation_get_namespace_request_t;
+
+typedef struct _ebpf_operation_get_namespace_reply
+{
+    ebpf_operation_header_t header;
+    GUID namespace_id;
+} ebpf_operation_get_namespace_reply_t;
 
 typedef enum _ebpf_ec_function
 {
@@ -266,10 +285,17 @@ typedef struct _ebpf_operation_map_get_next_key_reply
     uint8_t next_key[1];
 } ebpf_operation_map_get_next_key_reply_t;
 
+typedef enum _ebpf_pinning_action
+{
+    EBPF_PINNING_ACTION_PIN,
+    EBPF_PINNING_ACTION_UNPIN,
+} ebpf_pinning_action_t;
+
 typedef struct _ebpf_operation_update_map_pinning_request
 {
     struct _ebpf_operation_header header;
     ebpf_handle_t handle;
+    ebpf_pinning_action_t action;
     uint8_t path[1];
 } ebpf_operation_update_pinning_request_t;
 

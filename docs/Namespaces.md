@@ -122,6 +122,9 @@ on the operation, not just whether an API accepts an fd or object pointer.
 Call `ebpf_set_thread_namespace()` on the thread performing namespace-dependent
 work. Check the result; if selection fails, do not proceed with that work.
 
+Select or change the namespace between synchronous SDK calls. Reentrant
+namespace changes during an SDK operation are not supported.
+
 Namespace selection remains on a worker until explicitly changed. If subsequent
 work expects the default namespace, reset the worker to `GUID_NULL` before
 returning it to the pool, whether the current work succeeds or fails. Check the
@@ -328,8 +331,22 @@ set namespace {00000000-0000-0000-0000-000000000000}
 Selection does not persist after netsh exits. Running SET in one netsh process
 does not affect a later invocation or another application.
 
-Existing commands also accept an optional `namespace={GUID}` argument, scoped
-to that command:
+Only the following commands in the `ebpf` context accept an optional
+`namespace={GUID}` argument, scoped to that command:
+
+| Group | Commands accepting `namespace={GUID}` |
+| --- | --- |
+| Programs | `add program`, `delete program`, `set program`, `show programs` |
+| Pinning | `pin program`, `unpin program`, `pin map`, `unpin map` |
+| Inspection | `show maps`, `show links`, `show pins` |
+
+The file-inspection commands `show disassembly`, `show sections`,
+`show verification`, and `show hash` do not accept `namespace=`. They inspect
+or verify file content rather than operate on existing namespace-owned objects.
+
+The system-wide `show processes` diagnostic also does not accept `namespace=`.
+
+For example:
 
 ```text
 netsh ebpf add program filename=<file> namespace={GUID}

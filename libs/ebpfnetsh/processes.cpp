@@ -201,12 +201,14 @@ handle_ebpf_show_processes(
     OUT BOOL* done)
 {
     UNREFERENCED_PARAMETER(argv);
-    UNREFERENCED_PARAMETER(current_index);
-    UNREFERENCED_PARAMETER(argc);
     UNREFERENCED_PARAMETER(machine);
     UNREFERENCED_PARAMETER(flags);
     UNREFERENCED_PARAMETER(data);
     UNREFERENCED_PARAMETER(done);
+
+    if (current_index != argc) {
+        return ERROR_INVALID_SYNTAX;
+    }
 
     // Check whether we are running elevated.
     if (!_is_elevated()) {

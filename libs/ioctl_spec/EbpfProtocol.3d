@@ -40,8 +40,8 @@
 #define HEADER_SIZE         8
 #define HEADER_PAD_SIZE     2
 
-// Maximum valid operation ID (EBPF_OPERATION_LINK_SET_LEGACY_MODE = 45)
-#define MAX_OPERATION_ID    45
+// Maximum valid operation ID (EBPF_OPERATION_GET_NAMESPACE = 47)
+#define MAX_OPERATION_ID    47
 
 // Operation IDs that need specific validation
 #define OP_CREATE_PROGRAM                    2
@@ -63,11 +63,14 @@
 #define OP_MAP_DELETE_ELEMENT_BATCH           35
 #define OP_MAP_GET_NEXT_KEY_VALUE_BATCH       36
 #define OP_GET_NEXT_PINNED_OBJECT_PATH       38
+#define OP_SET_NAMESPACE                    46
+#define OP_GET_NAMESPACE                    47
 
 // Enum maximums
 #define EBPF_CODE_TYPE_MAX      3     // EBPF_CODE_NATIVE
 #define EBPF_MAP_OPTION_MAX     2     // EBPF_EXIST
 #define EBPF_OBJECT_TYPE_MAX    3     // EBPF_OBJECT_PROGRAM
+#define EBPF_PINNING_ACTION_MAX 1     // EBPF_PINNING_ACTION_UNPIN
 
 // Byte offset of variable-length data from start of message.
 // Must match offsetof() on the C struct (x64 MSVC, default packing).
@@ -79,7 +82,7 @@
 #define MAP_UPDATE_WITH_HANDLE_KEY_OFFSET       28
 #define DELETE_ELEMENT_KEY_OFFSET               16
 #define GET_NEXT_KEY_PREVIOUS_KEY_OFFSET        16
-#define UPDATE_PINNING_PATH_OFFSET              16
+#define UPDATE_PINNING_PATH_OFFSET              20
 #define GET_PINNED_OBJECT_PATH_OFFSET            8
 #define LINK_PROGRAM_DATA_OFFSET                32
 #define UNLINK_PROGRAM_DATA_OFFSET              41
@@ -258,12 +261,14 @@ where (MessageLength >= GET_NEXT_KEY_PREVIOUS_KEY_OFFSET)
 
   Body layout after 8-byte header:
     ebpf_handle_t handle    (8 bytes, offset 8)
-    uint8_t path[]          (variable, offset 16)
+    ebpf_pinning_action_t action (4 bytes, offset 16)
+    uint8_t path[]          (variable, offset 20)
 */
 typedef struct _UPDATE_PINNING_BODY (UINT16 MessageLength)
 where (MessageLength >= UPDATE_PINNING_PATH_OFFSET)
 {
     UINT8 Handle[8];
+    UINT32 Action { Action <= EBPF_PINNING_ACTION_MAX };
     UINT8 Path[:byte-size (UINT32)(MessageLength - UPDATE_PINNING_PATH_OFFSET)];
 } UPDATE_PINNING_BODY;
 
@@ -440,6 +445,18 @@ where (MessageLength >= HEADER_SIZE)
     UINT8 Rest[:byte-size (UINT32)(MessageLength - HEADER_SIZE)];
 } GENERIC_BODY;
 
+typedef struct _GUID_BODY (UINT16 MessageLength)
+where (MessageLength == HEADER_SIZE + 16)
+{
+    UINT8 Guid[16];
+} GUID_BODY;
+
+typedef struct _GET_NAMESPACE_BODY (UINT16 MessageLength)
+where (MessageLength == HEADER_SIZE)
+{
+    UINT8 Rest[:byte-size (UINT32)(MessageLength - HEADER_SIZE)];
+} GET_NAMESPACE_BODY;
+
 
 // ============================================================================
 // Operation body dispatcher
@@ -486,6 +503,10 @@ casetype _OPERATION_BODY (UINT32 Id, UINT16 MessageLength)
             MAP_GET_NEXT_KEY_VALUE_BATCH_BODY(MessageLength)    MapGetNextKeyValueBatch;
         case OP_GET_NEXT_PINNED_OBJECT_PATH:
             PINNED_OBJECT_PATH_BODY(MessageLength)              PinnedObjectPath;
+        case OP_SET_NAMESPACE:
+            GUID_BODY(MessageLength)                            SetNamespace;
+        case OP_GET_NAMESPACE:
+            GET_NAMESPACE_BODY(MessageLength)                   GetNamespace;
         default:
             GENERIC_BODY(MessageLength)                         Generic;
     }

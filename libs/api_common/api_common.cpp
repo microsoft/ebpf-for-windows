@@ -210,7 +210,6 @@ ebpf_clear_thread_local_storage() noexcept
     clear_program_info_cache();
     set_program_under_verification(ebpf_handle_invalid);
     set_verification_program_type(nullptr);
-    clean_up_sync_device_handle();
     _map_annotations.clear();
     _map_annotation_names.clear();
 }

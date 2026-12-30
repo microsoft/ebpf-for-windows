@@ -97,6 +97,7 @@ typedef struct _ebpf_native_module
 
 typedef struct _ebpf_native_module_instance
 {
+    GUID namespace_id;
     ebpf_native_module_t* module;
     GUID instance_id;
     ebpf_native_map_t* maps;
@@ -541,7 +542,12 @@ _ebpf_native_clean_up_maps(
             // Map should only be unpinned if this is a failure case, and the map
             // was created and pinned while loading the native module.
             if (map->pin_path.value && map->pinned && !map->reused) {
-                ebpf_assert_success(ebpf_core_update_pinning(UINT64_MAX, &map->pin_path));
+                // Use the handle to find the map's namespace and avoid unpinning a different map at the same path.
+                ebpf_result_t result = ebpf_core_delete_pinning_if_matches(map->handle, &map->pin_path);
+                if (result != EBPF_SUCCESS && result != EBPF_KEY_NOT_FOUND) {
+                    EBPF_LOG_MESSAGE_ERROR(
+                        EBPF_TRACELOG_LEVEL_ERROR, EBPF_TRACELOG_KEYWORD_NATIVE, "Native pin rollback failed", result);
+                }
             }
         }
         if (map->pin_path.value) {
@@ -1392,7 +1398,8 @@ _ebpf_native_validate_map(_In_ const ebpf_native_map_t* map, ebpf_handle_t origi
         }
 
         // For map-in-map, validate the inner map template also.
-        result = ebpf_core_get_handle_by_id(EBPF_OBJECT_MAP, info.inner_map_id, &inner_map_handle);
+        result =
+            ebpf_core_get_handle_by_id(&object->namespace_id, EBPF_OBJECT_MAP, info.inner_map_id, &inner_map_handle);
         if (result != EBPF_SUCCESS) {
             result = EBPF_INVALID_ARGUMENT;
             goto Exit;
@@ -1407,13 +1414,13 @@ Exit:
 }
 
 static ebpf_result_t
-_ebpf_native_reuse_map(_Inout_ ebpf_native_map_t* map)
+_ebpf_native_reuse_map(_In_ const GUID* namespace_id, _Inout_ ebpf_native_map_t* map)
 {
     EBPF_LOG_ENTRY();
     ebpf_result_t result = EBPF_SUCCESS;
     ebpf_handle_t handle = ebpf_handle_invalid;
     // Check if a map is already present with this pin path.
-    result = ebpf_core_get_pinned_object(&map->pin_path, &handle);
+    result = ebpf_core_get_pinned_object(namespace_id, &map->pin_path, &handle);
     if (result != EBPF_SUCCESS) {
         // Treat EBPF_KEY_NOT_FOUND as success.
         if (result == EBPF_KEY_NOT_FOUND) {
@@ -1436,7 +1443,7 @@ _ebpf_native_reuse_map(_Inout_ ebpf_native_map_t* map)
     map->pinned = true;
 
 Exit:
-    if (result != EBPF_SUCCESS) {
+    if (result != EBPF_SUCCESS && handle != ebpf_handle_invalid) {
         ebpf_assert_success(ebpf_handle_close(handle));
     }
     EBPF_RETURN_RESULT(result);
@@ -1671,7 +1678,7 @@ _ebpf_native_create_maps(_Inout_ ebpf_native_module_instance_t* instance, _In_op
         }
 
         if (native_map->entry.definition.pinning == LIBBPF_PIN_BY_NAME) {
-            result = _ebpf_native_reuse_map(native_map);
+            result = _ebpf_native_reuse_map(&instance->namespace_id, native_map);
             if (result != EBPF_SUCCESS) {
                 break;
             }
@@ -1694,7 +1701,8 @@ _ebpf_native_create_maps(_Inout_ ebpf_native_module_instance_t* instance, _In_op
         map_definition.max_entries = native_map->entry.definition.max_entries;
         map_definition.map_flags = native_map->entry.map_flags;
 
-        result = ebpf_core_create_map(&map_name, &map_definition, inner_map_handle, &native_map->handle);
+        result = ebpf_core_create_map(
+            &instance->namespace_id, &map_name, &map_definition, inner_map_handle, &native_map->handle);
         if (result != EBPF_SUCCESS) {
             break;
         }
@@ -1704,7 +1712,7 @@ _ebpf_native_create_maps(_Inout_ ebpf_native_module_instance_t* instance, _In_op
 
         // If pin_path is set and the map is not yet pinned, pin it now.
         if (native_map->pin_path.value != NULL && !native_map->pinned) {
-            result = ebpf_core_update_pinning(native_map->handle, &native_map->pin_path);
+            result = ebpf_core_update_pinning(&instance->namespace_id, native_map->handle, &native_map->pin_path);
             if (result != EBPF_SUCCESS) {
                 break;
             }
@@ -2235,7 +2243,7 @@ _ebpf_native_load_programs(_Inout_ ebpf_native_module_instance_t* instance)
             parameters.program_info_hash_type.length = hash_type_length;
         }
 
-        result = ebpf_program_create_and_initialize(&parameters, &native_program->handle);
+        result = ebpf_program_create_and_initialize(&instance->namespace_id, &parameters, &native_program->handle);
         if (result != EBPF_SUCCESS) {
             goto Done;
         }
@@ -2360,7 +2368,7 @@ Done:
 
 _Must_inspect_result_ ebpf_result_t
 ebpf_native_load(
-    _In_reads_(service_name_length) const wchar_t* service_name,
+    _In_reads_bytes_(service_name_length) const wchar_t* service_name,
     uint16_t service_name_length,
     _In_ const GUID* module_id,
     _Out_ ebpf_handle_t* module_handle,
@@ -2488,6 +2496,7 @@ Done:
 
 _Must_inspect_result_ ebpf_result_t
 ebpf_native_load_programs(
+    _In_ const GUID* namespace_id,
     _In_ const GUID* module_id,
     _In_opt_z_ const char* pin_root_path,
     size_t count_of_map_handles,
@@ -2509,6 +2518,7 @@ ebpf_native_load_programs(
     bool maps_created = false;
     bool programs_created = false;
     ebpf_native_module_instance_t instance = {0};
+    instance.namespace_id = *namespace_id;
 
     if ((count_of_map_handles > 0 && map_handles == NULL) ||
         (count_of_program_handles > 0 && program_handles == NULL)) {

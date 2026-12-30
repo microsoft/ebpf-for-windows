@@ -38,10 +38,12 @@ namespace ebpf {
 #include <in6addr.h>
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <cguid.h>
 #include <chrono>
 #include <lsalookup.h>
 #include <mutex>
+#include <set>
 #define _NTDEF_ // UNICODE_STRING is already defined
 #include <ntsecapi.h>
 #include <thread>
@@ -599,8 +601,7 @@ _callgraph_bpf2bpf_test(ebpf_execution_type_t execution_type)
     // Expected return: RESULT_REDIRECT (2).
     {
         program_load_attach_helper_t program_helper;
-        program_helper.initialize(
-            file_name, BPF_PROG_TYPE_SAMPLE, "entry_program1", execution_type, nullptr, 0, hook);
+        program_helper.initialize(file_name, BPF_PROG_TYPE_SAMPLE, "entry_program1", execution_type, nullptr, 0, hook);
 
         INITIALIZE_SAMPLE_CONTEXT;
         uint32_t hook_result = 0;
@@ -612,8 +613,7 @@ _callgraph_bpf2bpf_test(ebpf_execution_type_t execution_type)
     // Expected return: RESULT_PERMIT (1).
     {
         program_load_attach_helper_t program_helper;
-        program_helper.initialize(
-            file_name, BPF_PROG_TYPE_SAMPLE, "entry_program2", execution_type, nullptr, 0, hook);
+        program_helper.initialize(file_name, BPF_PROG_TYPE_SAMPLE, "entry_program2", execution_type, nullptr, 0, hook);
 
         INITIALIZE_SAMPLE_CONTEXT;
         uint32_t hook_result = 0;
@@ -696,13 +696,7 @@ _callgraph_bpf2bpf_test(ebpf_execution_type_t execution_type)
             (execution_type == EBPF_EXECUTION_NATIVE ? "bpf2bpf_loop_um.dll" : "bpf2bpf_loop.o");
         program_load_attach_helper_t program_helper;
         program_helper.initialize(
-            stack_frame_file_name,
-            BPF_PROG_TYPE_SAMPLE,
-            "stack_frame_test_entry",
-            execution_type,
-            nullptr,
-            0,
-            hook);
+            stack_frame_file_name, BPF_PROG_TYPE_SAMPLE, "stack_frame_test_entry", execution_type, nullptr, 0, hook);
 
         INITIALIZE_SAMPLE_CONTEXT;
         uint32_t hook_result = 0;
@@ -738,8 +732,8 @@ sample_ring_buffer_test(ebpf_execution_type_t execution_type)
     const char* error_message = nullptr;
     int result;
 
-    result = ebpf_program_load(
-        file_name, BPF_PROG_TYPE_UNSPEC, execution_type, &unique_object, &program_fd, &error_message);
+    result =
+        ebpf_program_load(file_name, BPF_PROG_TYPE_UNSPEC, execution_type, &unique_object, &program_fd, &error_message);
 
     if (error_message) {
         printf("ebpf_program_load failed with %s\n", error_message);
@@ -1171,6 +1165,9 @@ TEST_CASE("native global variables reject section size mismatch", "[end_to_end][
     REQUIRE(_load_native_program_for_negative_test("global_vars_um.dll") == 0);
 }
 
+static void
+_native_namespace_initializer_cleanup_test();
+
 // Verify that a native map-in-map initializer referencing a nonexistent map is rejected, then confirm that the
 // unmodified initializer succeeds and stores the expected inner map in the outer map.
 TEST_CASE("native map initial values reject missing targets", "[end_to_end][native][negative]")
@@ -1185,6 +1182,11 @@ TEST_CASE("native map initial values reject missing targets", "[end_to_end][nati
     REQUIRE(hook.initialize() == EBPF_SUCCESS);
     program_info_provider_t sample_program_info;
     REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_SAMPLE) == EBPF_SUCCESS);
+
+    if (GENERATE(false, true)) {
+        _native_namespace_initializer_cleanup_test();
+        return;
+    }
 
     map_initial_value_target_mutation_t mutation = {};
     {
@@ -1775,6 +1777,48 @@ _map_pinning_test(ebpf_execution_type_t execution_type)
 }
 
 DECLARE_ALL_TEST_CASES("map_pinning_test", "[end_to_end]", _map_pinning_test);
+
+static const GUID _namespace_test_a = {0x34b032b1, 0x564a, 0x40e1, {1, 3, 5, 7, 2, 4, 6, 8}};
+static const GUID _namespace_test_b = {0x34b032b2, 0x564a, 0x40e1, {1, 3, 5, 7, 2, 4, 6, 8}};
+
+class _test_namespace_scope
+{
+  public:
+    explicit _test_namespace_scope(const GUID& selected)
+    {
+        REQUIRE(ebpf_get_thread_namespace(&previous) == EBPF_SUCCESS);
+        REQUIRE(ebpf_set_thread_namespace(&selected) == EBPF_SUCCESS);
+    }
+    ~_test_namespace_scope() { CHECK(ebpf_set_thread_namespace(&previous) == EBPF_SUCCESS); }
+
+  private:
+    GUID previous{};
+};
+
+class _test_namespace_fd
+{
+  public:
+    explicit _test_namespace_fd(fd_t value) : value(value) {}
+    ~_test_namespace_fd()
+    {
+        if (value >= 0) {
+            CHECK(ebpf_close_fd(value) == EBPF_SUCCESS);
+        }
+    }
+    _test_namespace_fd(const _test_namespace_fd&) = delete;
+    _test_namespace_fd&
+    operator=(const _test_namespace_fd&) = delete;
+    fd_t value;
+};
+
+static uint32_t
+_namespace_map_id(fd_t fd)
+{
+    bpf_map_info info{};
+    uint32_t size = sizeof(info);
+    REQUIRE(bpf_obj_get_info_by_fd(fd, &info, &size) == 0);
+    return info.id;
+}
 
 TEST_CASE("pinned_map_enum", "[end_to_end]")
 {
@@ -2966,6 +3010,167 @@ _map_reuse_custom_path_test(ebpf_execution_type_t execution_type)
 
 DECLARE_ALL_TEST_CASES("map_reuse_custom_path", "[end_to_end]", _map_reuse_custom_path_test);
 
+static std::set<uint32_t>
+_namespace_program_ids()
+{
+    std::set<uint32_t> ids;
+    uint32_t id = 0;
+    while (bpf_prog_get_next_id(id, &id) == 0) {
+        ids.insert(id);
+    }
+    REQUIRE(errno == ENOENT);
+    return ids;
+}
+
+static void
+_native_namespace_initializer_cleanup_test()
+{
+    _test_namespace_scope scope(_namespace_test_a);
+    const char* outer_path = "/custompath/kernel_ns_initializer/outer_map";
+    const char* inner_path = "/custompath/kernel_ns_initializer/inner_map";
+    bpf_object_open_opts options{};
+    options.pin_root_path = "/custompath/kernel_ns_initializer";
+    _test_namespace_fd existing(bpf_map_create(BPF_MAP_TYPE_HASH, "reuse_control", 4, 4, 1, nullptr));
+    REQUIRE(existing.value > 0);
+    REQUIRE(bpf_obj_pin(existing.value, inner_path) == 0);
+    const auto inner_id = _namespace_map_id(existing.value);
+    uint32_t key = 0, value = 0x1111;
+    REQUIRE(bpf_map_update_elem(existing.value, &key, &value, 0) == 0);
+    const auto initial_programs = _namespace_program_ids();
+    REQUIRE(ebpf_set_thread_namespace(&_namespace_test_b) == EBPF_SUCCESS);
+    _test_namespace_fd foreign(bpf_map_create(BPF_MAP_TYPE_ARRAY, "foreign", 4, 4, 1, nullptr));
+    REQUIRE(foreign.value > 0);
+    value = 0x2222;
+    REQUIRE(bpf_map_update_elem(foreign.value, &key, &value, 0) == 0);
+    for (auto path : {outer_path, inner_path}) {
+        REQUIRE(bpf_obj_pin(foreign.value, path) == 0);
+    }
+    REQUIRE(ebpf_set_thread_namespace(&_namespace_test_a) == EBPF_SUCCESS);
+    struct initializer_mutation
+    {
+        bool invalid_target;
+        bool applied = false;
+        map_initial_value_target_mutation_t target{};
+        std::array<map_entry_t*, 2> maps{};
+        std::array<ebpf_pin_type_t, 2> original_pinning{};
+    };
+    auto mutate = +[](metadata_table_t* table, void* context) {
+        auto& mutation = *static_cast<initializer_mutation*>(context);
+        if (mutation.applied) {
+            return;
+        }
+        mutation.applied = true;
+        if (mutation.invalid_target) {
+            _mutate_map_initial_value_target(table, &mutation.target);
+        }
+        map_entry_t* maps = nullptr;
+        size_t count = 0;
+        table->maps(&maps, &count);
+        if (maps == nullptr || count == 0) {
+            return;
+        }
+        const auto entry_size = maps[0].header.total_size;
+        for (size_t index = 0; index < count; index++) {
+            auto* entry = reinterpret_cast<map_entry_t*>(reinterpret_cast<uint8_t*>(maps) + index * entry_size);
+            for (size_t slot = 0; slot < 2; slot++) {
+                if (strcmp(entry->name, slot == 0 ? "inner_map" : "outer_map") == 0) {
+                    mutation.maps[slot] = entry;
+                    mutation.original_pinning[slot] = entry->definition.pinning;
+                    entry->definition.pinning = static_cast<ebpf_pin_type_t>(LIBBPF_PIN_BY_NAME);
+                }
+            }
+        }
+    };
+    auto restore = +[](void* context) {
+        auto& mutation = *static_cast<initializer_mutation*>(context);
+        _restore_map_initial_value_target(&mutation.target);
+        for (size_t slot = 0; slot < mutation.maps.size(); slot++) {
+            if (mutation.maps[slot] != nullptr) {
+                mutation.maps[slot]->definition.pinning = mutation.original_pinning[slot];
+            }
+        }
+    };
+    const char* file = "map_in_map_initializer_um.dll";
+    initializer_mutation failure{true};
+    {
+        bpf_object_ptr failed(bpf_object__open_file(file, &options));
+        REQUIRE(failed != nullptr);
+        scoped_native_module_metadata_hook metadata_hook(mutate, &failure, restore);
+        set_native_module_failures(true);
+        const auto result = bpf_object__load(failed.get());
+        set_native_module_failures(false);
+        REQUIRE(result == -EINVAL);
+        REQUIRE(failure.target.applied);
+        REQUIRE(failure.maps[0] != nullptr);
+        REQUIRE(failure.maps[1] != nullptr);
+    }
+    REQUIRE(_namespace_program_ids() == initial_programs);
+    {
+        _test_namespace_fd pinned(bpf_obj_get(inner_path));
+        REQUIRE(pinned.value > 0);
+        REQUIRE(_namespace_map_id(pinned.value) == inner_id);
+        REQUIRE(bpf_map_lookup_elem(pinned.value, &key, &value) == 0);
+        REQUIRE(value == 0x1111);
+        _test_namespace_fd removed_pin(bpf_obj_get(outer_path));
+        REQUIRE(removed_pin.value < 0);
+    }
+    auto verify_foreign_pins = [&]() {
+        _test_namespace_scope foreign_scope(_namespace_test_b);
+        for (auto path : {outer_path, inner_path}) {
+            _test_namespace_fd pinned(bpf_obj_get(path));
+            REQUIRE(pinned.value > 0);
+            REQUIRE(_namespace_map_id(pinned.value) == _namespace_map_id(foreign.value));
+            uint32_t foreign_value = 0;
+            REQUIRE(bpf_map_lookup_elem(pinned.value, &key, &foreign_value) == 0);
+            REQUIRE(foreign_value == 0x2222);
+        }
+    };
+    verify_foreign_pins();
+    {
+        bpf_object_ptr retry(bpf_object__open_file(file, &options));
+        REQUIRE(retry != nullptr);
+        initializer_mutation valid{false};
+        {
+            scoped_native_module_metadata_hook metadata_hook(mutate, &valid, restore);
+            REQUIRE(bpf_object__load(retry.get()) == 0);
+            REQUIRE(valid.maps[0] != nullptr);
+            REQUIRE(valid.maps[1] != nullptr);
+        }
+        bpf_program* program;
+        bpf_object__for_each_program(program, retry.get())
+        {
+            bpf_prog_info info{};
+            uint32_t size = sizeof(info);
+            REQUIRE(bpf_obj_get_info_by_fd(bpf_program__fd(program), &info, &size) == 0);
+            REQUIRE(ebpf_set_thread_namespace(&_namespace_test_b) == EBPF_SUCCESS);
+            REQUIRE(bpf_prog_get_fd_by_id(info.id) < 0);
+            REQUIRE(ebpf_set_thread_namespace(&_namespace_test_a) == EBPF_SUCCESS);
+            _test_namespace_fd opened(bpf_prog_get_fd_by_id(info.id));
+            REQUIRE(opened.value > 0);
+        }
+        auto* reused = bpf_object__find_map_by_name(retry.get(), "inner_map");
+        REQUIRE(reused != nullptr);
+        REQUIRE(_namespace_map_id(bpf_map__fd(reused)) == inner_id);
+        auto* outer = bpf_object__find_map_by_name(retry.get(), "outer_map");
+        REQUIRE(outer != nullptr);
+        ebpf_id_t initialized_inner_id = 0;
+        REQUIRE(bpf_map_lookup_elem(bpf_map__fd(outer), &key, &initialized_inner_id) == 0);
+        REQUIRE(initialized_inner_id == inner_id);
+    }
+    {
+        _test_namespace_fd pinned(bpf_obj_get(outer_path));
+        if (pinned.value > 0) {
+            REQUIRE(ebpf_object_unpin(outer_path) == EBPF_SUCCESS);
+        }
+    }
+    REQUIRE(ebpf_object_unpin(inner_path) == EBPF_SUCCESS);
+    verify_foreign_pins();
+    REQUIRE(ebpf_set_thread_namespace(&_namespace_test_b) == EBPF_SUCCESS);
+    for (auto path : {outer_path, inner_path}) {
+        REQUIRE(ebpf_object_unpin(path) == EBPF_SUCCESS);
+    }
+}
+
 TEST_CASE("native custom-root pin rollback", "[end_to_end][native]")
 {
     _test_helper_end_to_end test_helper;
@@ -3363,6 +3568,107 @@ TEST_CASE("load_native_program_negative2", "[end-to-end]")
         ERROR_PATH_NOT_FOUND);
 }
 
+static void
+_native_namespace_concurrent_load_test()
+{
+    const auto first_thread = GENERATE(size_t{0}, size_t{1});
+    _test_namespace_scope scope(_namespace_test_a);
+    GUID module_id{};
+    SC_HANDLE service_handle = nullptr;
+    _test_handle_helper module_handle;
+    size_t map_count = 0, program_count = 0;
+    _create_service_helper(L"test_sample_ebpf_um.dll", NATIVE_DRIVER_SERVICE_NAME, &module_id, &service_handle);
+    REQUIRE(ebpf_authorize_native_module_wrapper(&module_id, "test_sample_ebpf_um.dll") == EBPF_SUCCESS);
+    std::wstring service_path = std::wstring(SERVICE_PATH_PREFIX) + NATIVE_DRIVER_SERVICE_NAME;
+    REQUIRE(
+        test_ioctl_load_native_module(
+            service_path, &module_id, module_handle.get_handle_pointer(), &map_count, &program_count) == ERROR_SUCCESS);
+    struct load_result
+    {
+        ebpf_result_t selection = EBPF_FAILED;
+        uint32_t result = ERROR_INVALID_STATE;
+        std::vector<ebpf_handle_t> maps;
+        std::vector<ebpf_handle_t> programs;
+        ~load_result()
+        {
+            auto close_handles = [](const std::vector<ebpf_handle_t>& handles) {
+                for (auto handle : handles) {
+                    if (handle != ebpf_handle_invalid) {
+                        CHECK(ebpf_api_close_handle(handle) == EBPF_SUCCESS);
+                    }
+                }
+            };
+            close_handles(programs);
+            close_handles(maps);
+        }
+    };
+    std::array<load_result, 2> results;
+    const std::array<GUID, 2> namespaces = {_namespace_test_a, _namespace_test_b};
+    for (auto& result : results) {
+        result.maps.resize(map_count, ebpf_handle_invalid);
+        result.programs.resize(program_count, ebpf_handle_invalid);
+    }
+    std::barrier start(3);
+    std::array<std::jthread, 2> workers;
+    for (size_t offset = 0; offset < workers.size(); offset++) {
+        const size_t index = (first_thread + offset) % workers.size();
+        workers[index] = std::jthread([&, index]() {
+            auto& result = results[index];
+            result.selection = ebpf_set_thread_namespace(&namespaces[index]);
+            start.arrive_and_wait();
+            if (result.selection == EBPF_SUCCESS) {
+                result.result = test_ioctl_load_native_programs(
+                    &module_id, nullptr, map_count, result.maps.data(), program_count, result.programs.data());
+            }
+            ebpf_api_thread_local_cleanup();
+        });
+    }
+    start.arrive_and_wait();
+    for (auto& worker : workers) {
+        worker.join();
+    }
+    CAPTURE(first_thread, results[0].result, results[1].result);
+    REQUIRE(results[0].selection == EBPF_SUCCESS);
+    REQUIRE(results[1].selection == EBPF_SUCCESS);
+    const size_t winner = results[0].result == ERROR_SUCCESS ? 0 : 1;
+    REQUIRE(results[winner].result == ERROR_SUCCESS);
+    REQUIRE(results[1 - winner].result == ERROR_OBJECT_ALREADY_EXISTS);
+    for (auto handle : results[1 - winner].maps) {
+        REQUIRE(handle == ebpf_handle_invalid);
+    }
+    for (auto handle : results[1 - winner].programs) {
+        REQUIRE(handle == ebpf_handle_invalid);
+    }
+    REQUIRE(ebpf_set_thread_namespace(&namespaces[winner]) == EBPF_SUCCESS);
+    std::vector<uint32_t> map_ids;
+    uint32_t id = 0;
+    while (bpf_map_get_next_id(id, &id) == 0) {
+        map_ids.push_back(id);
+        _test_namespace_fd opened(bpf_map_get_fd_by_id(id));
+        REQUIRE(opened.value > 0);
+    }
+    REQUIRE(errno == ENOENT);
+    REQUIRE(map_ids.size() == map_count);
+    const auto program_ids = _namespace_program_ids();
+    REQUIRE(program_ids.size() == program_count);
+    for (auto program_id : program_ids) {
+        _test_namespace_fd opened(bpf_prog_get_fd_by_id(program_id));
+        REQUIRE(opened.value > 0);
+    }
+    for (const auto& other : {namespaces[1 - winner], GUID_NULL}) {
+        REQUIRE(ebpf_set_thread_namespace(&other) == EBPF_SUCCESS);
+        REQUIRE(bpf_map_get_next_id(0, &id) < 0);
+        REQUIRE(bpf_prog_get_next_id(0, &id) < 0);
+        for (auto map_id : map_ids) {
+            REQUIRE(bpf_map_get_fd_by_id(map_id) < 0);
+        }
+        for (auto program_id : program_ids) {
+            REQUIRE(bpf_prog_get_fd_by_id(program_id) < 0);
+        }
+    }
+    Platform::_delete_service(service_handle);
+}
+
 // Load native module and then try to reload the same module.
 TEST_CASE("load_native_program_negative3", "[end-to-end]")
 {
@@ -3387,6 +3693,15 @@ TEST_CASE("load_native_program_negative3", "[end-to-end]")
 
     program_info_provider_t sample_program_info;
     REQUIRE(sample_program_info.initialize(EBPF_PROGRAM_TYPE_SAMPLE) == EBPF_SUCCESS);
+
+    if (GENERATE(false, true)) {
+        if (cxplat_fault_injection_is_enabled()) {
+            WARN("The existing duplicate-load scenario participates in the systematic fault campaign.");
+            return;
+        }
+        _native_namespace_concurrent_load_test();
+        return;
+    }
 
     // Load a valid native module.
     error = ebpf_program_load(
@@ -3470,8 +3785,10 @@ TEST_CASE("load_native_program_reply_compatibility", "[end_to_end][native]")
     const size_t reply_length = legacy_reply_size + extra_reply_bytes;
     ebpf_protocol_buffer_t reply_buffer(reply_length + (direct_dispatch ? 1 : 0), 0xa5);
     if (direct_dispatch) {
+        ebpf_request_context_t scope{};
         REQUIRE(
             ebpf_core_invoke_protocol_handler(
+                &scope,
                 EBPF_OPERATION_LOAD_NATIVE_PROGRAMS,
                 request_buffer.data(),
                 static_cast<uint16_t>(request_buffer.size()),

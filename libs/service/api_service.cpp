@@ -966,3 +966,11 @@ ebpf_service_cleanup() noexcept
 {
     clean_up_async_device_handle();
 }
+
+void
+ebpf_service_thread_local_cleanup() noexcept
+{
+    ebpf_clear_thread_local_storage();
+    // RPC workers do not receive the SDK DLL's thread-detach cleanup.
+    clean_up_sync_device_handle();
+}

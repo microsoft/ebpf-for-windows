@@ -339,7 +339,7 @@ bpf_program__unpin(struct bpf_program* prog, const char* path)
         return libbpf_err(-EINVAL);
     }
 
-    result = ebpf_object_unpin(path);
+    result = ebpf_object_unpin_by_fd(prog->fd, path);
     if (result) {
         return libbpf_result_err(result);
     }

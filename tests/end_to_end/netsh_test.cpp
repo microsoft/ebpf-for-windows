@@ -91,6 +91,18 @@ test_expected_output_line_by_line(const std::string& expected_output, const std:
     }
 }
 
+TEST_CASE("show file commands reject namespace argument", "[netsh][disassembly][sections][verification][hash]")
+{
+    _test_helper_netsh test_helper;
+    test_helper.initialize();
+
+    auto command = GENERATE(
+        handle_ebpf_show_disassembly, handle_ebpf_show_sections, handle_ebpf_show_verification, handle_ebpf_show_hash);
+    int result;
+    _run_netsh_command(command, L"bpf.o", L"namespace={2d0fcaf1-5ca8-4329-b74c-accbe7a2aa02}", nullptr, &result);
+    REQUIRE(result == ERROR_INVALID_SYNTAX);
+}
+
 TEST_CASE("show disassembly bpf_call.o", "[netsh][disassembly]")
 {
     // Start the test helper so the netsh command can get helper prototypes.
@@ -1138,6 +1150,17 @@ _test_cgroup_sock_addr_compartment_parameter(ebpf_execution_type_t execution_typ
 }
 DECLARE_JIT_TEST_CASES(
     "cgroup_sock_addr compartment parameter", "[netsh][programs]", _test_cgroup_sock_addr_compartment_parameter);
+
+TEST_CASE("show processes rejects namespace argument", "[netsh][processes]")
+{
+    _test_helper_netsh test_helper;
+    test_helper.initialize();
+
+    int result;
+    run_netsh_command_with_args(
+        handle_ebpf_show_processes, &result, 1, L"namespace={2d0fcaf1-5ca8-4329-b74c-accbe7a2aa02}");
+    REQUIRE(result == ERROR_INVALID_SYNTAX);
+}
 
 TEST_CASE("show processes", "[netsh][processes]")
 {

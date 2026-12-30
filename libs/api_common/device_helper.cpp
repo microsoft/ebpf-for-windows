@@ -58,16 +58,13 @@ initialize_sync_device_handle()
     if (_sync_device_handle != ebpf_handle_invalid) {
         return EBPF_ALREADY_INITIALIZED;
     }
-
     // Open the device handle without the FILE_FLAG_OVERLAPPED flag for synchronous calls.
     _sync_device_handle =
         Platform::CreateFile(EBPF_DEVICE_WIN32_NAME, GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, 0);
-
-    if (_sync_device_handle == ebpf_handle_invalid) {
-        return win32_error_code_to_ebpf_result(GetLastError());
+    if (_sync_device_handle == ebpf_handle_invalid && GetLastError() == ERROR_SUCCESS) {
+        SetLastError(ERROR_INVALID_HANDLE);
     }
-
-    return EBPF_SUCCESS;
+    return _sync_device_handle == ebpf_handle_invalid ? win32_error_code_to_ebpf_result(GetLastError()) : EBPF_SUCCESS;
 }
 
 void
@@ -84,9 +81,11 @@ clean_up_async_device_handle()
 void
 clean_up_sync_device_handle()
 {
+    // The control file is the only selection authority; close it only for terminal cleanup.
     if (_sync_device_handle != ebpf_handle_invalid) {
-        Platform::CloseHandle(_sync_device_handle);
+        ebpf_handle_t handle = _sync_device_handle;
         _sync_device_handle = ebpf_handle_invalid;
+        Platform::CloseHandle(handle);
     }
 }
 
@@ -99,6 +98,54 @@ get_sync_device_handle()
     }
 
     return _sync_device_handle;
+}
+
+static uint32_t
+_set_file_namespace(ebpf_handle_t handle, const GUID& namespace_id) noexcept
+{
+    ebpf_operation_set_namespace_request_t request{{sizeof(request), EBPF_OPERATION_SET_NAMESPACE}, namespace_id};
+    uint32_t returned = 0;
+    if (!Platform::DeviceIoControl(
+            handle, IOCTL_EBPF_CTL_METHOD_BUFFERED, &request, sizeof(request), nullptr, 0, &returned, nullptr)) {
+        uint32_t error = GetLastError();
+        EBPF_LOG_WIN32_API_FAILURE(EBPF_TRACELOG_KEYWORD_API, DeviceIoControl);
+        return error != ERROR_SUCCESS ? error : ERROR_GEN_FAILURE;
+    }
+    return returned == 0 ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
+}
+
+ebpf_result_t
+set_thread_namespace(_In_ const GUID* namespace_id) noexcept
+{
+    if (namespace_id == nullptr) {
+        return EBPF_INVALID_ARGUMENT;
+    }
+    const GUID requested_namespace = *namespace_id;
+    ebpf_handle_t handle = get_sync_device_handle();
+    if (handle == ebpf_handle_invalid) {
+        return win32_error_code_to_ebpf_result(GetLastError());
+    }
+    return win32_error_code_to_ebpf_result(_set_file_namespace(handle, requested_namespace));
+}
+
+ebpf_result_t
+get_thread_namespace(_Out_ GUID* namespace_id) noexcept
+{
+    if (namespace_id == nullptr) {
+        return EBPF_INVALID_ARGUMENT;
+    }
+    ebpf_operation_get_namespace_request_t request{{sizeof(request), EBPF_OPERATION_GET_NAMESPACE}};
+    ebpf_operation_get_namespace_reply_t reply{};
+    ebpf_result_t result = win32_error_code_to_ebpf_result(invoke_ioctl(request, reply));
+    if (result != EBPF_SUCCESS) {
+        return result;
+    }
+    if (reply.header.id != EBPF_OPERATION_GET_NAMESPACE || reply.header.length != sizeof(reply)) {
+        EBPF_LOG_MESSAGE(EBPF_TRACELOG_LEVEL_ERROR, EBPF_TRACELOG_KEYWORD_API, "Invalid thread namespace reply");
+        return EBPF_INVALID_STATE;
+    }
+    *namespace_id = reply.namespace_id;
+    return EBPF_SUCCESS;
 }
 
 ebpf_handle_t
