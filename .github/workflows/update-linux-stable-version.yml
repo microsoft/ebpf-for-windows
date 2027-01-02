@@ -85,7 +85,7 @@ jobs:
           printf '%s\n' "$CHECKSUM" >.github/linux-stable.sha256
 
       - name: Propose stable Linux version update
-        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03  # v8.1.4
+        uses: peter-evans/create-pull-request@ed93a59139395e0bda6bede05b747788823fdab4  # v8.1.7
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           add-paths: |
